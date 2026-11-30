@@ -1,3 +1,13 @@
+# =====================================================================================
+# FILE: db.py  -  SQLITE SCHEMA AND CONNECTION HANDLING
+# =====================================================================================
+# KEYWORDS: raw sqlite3 (no ORM), WAL mode, one connection PER THREAD (threading.local), foreign
+# keys ON, transactions
+#           (tx context manager: commit on success, rollback on error), multi-tenant schema (org_id
+# on every table),
+#           ON DELETE CASCADE, indexes, parameterised queries.
+# TABLES (10): orgs, users, sessions, hosts, host_enrolment, host_credentials, runs, jobs, metrics,
+# host_settings.
 """SQLite schema and connection handling for the multi-tenant control plane.
 
 Deliberately raw sqlite3 rather than an ORM. The whole data model is five tables with no
@@ -11,55 +21,94 @@ on because SQLite leaves them off by default and silently accepts orphaned rows 
 Both are per-connection PRAGMAs, so they are set in _connect, not once at startup.
 """
 
+# os: build the database file path.
 import os
+# sqlite3: Python's built-in embedded SQL database (a single file, no server to run).
 import sqlite3
+# threading: thread-local storage for per-thread connections.
 import threading
+# contextmanager: lets a generator function be used in a `with` block (see tx()).
 from contextlib import contextmanager
+# datetime helpers for UTC timestamps.
 from datetime import datetime, timezone
 
+# The database file itops.db sits next to the code and is created on first run (it is git-ignored).
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "itops.db")
 
+# WHY one connection per thread: a sqlite3 connection must not be shared across threads, and uvicorn
+# runs normal (sync) endpoints in a thread pool.
 # sqlite3 connections are not safe to share across threads, and uvicorn runs sync endpoints in
 # a thread pool. One connection per thread, created on first use.
+# threading.local(): an object whose attributes are separate for every thread.
 _local = threading.local()
 
 
+# utcnow: the ONE function used for every timestamp in the project.
 def utcnow() -> str:
     """ISO-8601 UTC. Stored as TEXT — SQLite has no native datetime, and an explicit,
     sortable, timezone-qualified string beats a float nobody can read in a shell."""
+    # ISO-8601 text such as 2026-11-30T17:31:21+00:00: sortable, readable and timezone-qualified.
     return datetime.now(timezone.utc).isoformat()
 
 
+# _connect: open a new connection with the right settings.
 def _connect() -> sqlite3.Connection:
+    # check_same_thread=False because the code manages threads itself (one connection per thread).
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    # row_factory=sqlite3.Row lets code read columns by NAME (row['status']).
     conn.row_factory = sqlite3.Row
+    # WAL (write-ahead log): readers and a writer can work at the same time, which suits the API
+    # plus the background collector.
     conn.execute("PRAGMA journal_mode=WAL")
+    # SQLite leaves FOREIGN KEYS off by default; this turns the checks (and cascades) on. These
+    # PRAGMAs are per connection, so they are set here.
     conn.execute("PRAGMA foreign_keys=ON")
+    # Wait up to 5 s for a lock instead of failing immediately.
     conn.execute("PRAGMA busy_timeout=5000")
     return conn
 
 
+# get_conn: this thread's connection, created on first use and then reused.
 def get_conn() -> sqlite3.Connection:
+    # getattr with a default: None if this thread has no connection yet.
     conn = getattr(_local, "conn", None)
     if conn is None:
         conn = _connect()
+        # Remember it in the thread-local storage.
         _local.conn = conn
     return conn
 
 
+# @contextmanager turns tx() into a `with tx() as c:` block.
 @contextmanager
 def tx():
     """Transaction scope. Commits on success, rolls back on any exception — without this,
     a failure partway through host creation leaves the host row but not its credential."""
+    # Get this thread's connection.
     conn = get_conn()
+    # try/except around the yield: whatever the caller does inside the `with` runs at the yield.
     try:
+        # Hand the connection to the caller.
         yield conn
+        # No exception: COMMIT, so all the writes become permanent together.
         conn.commit()
+    # Any exception inside the block...
     except Exception:
+        # ...ROLLBACK, so a half-finished change (a host row without its credential) is never
+        # stored.
         conn.rollback()
+        # Re-raise so the caller still sees the error.
         raise
 
 
+# THE SCHEMA, as one SQL script. Read the tables in this order: orgs (a customer) -> users ->
+# sessions (login tokens, stored hashed) -> hosts (any machine; connection_type local/agent/ssh) ->
+# host_enrolment (token and agent key HASHES) -> host_credentials (Fernet-encrypted SSH secret) ->
+# runs (audit trail of every agent run) -> jobs (the queue the polling daemon drains) -> metrics
+# (history for trends) -> host_settings (per-host thresholds). `IF NOT EXISTS` makes it safe to run
+# on every boot; `REFERENCES ... ON DELETE CASCADE` keeps children consistent; CHECK constraints
+# limit connection_type and job status to valid values; indexes support the queries run on every
+# request.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS orgs (
     id          TEXT PRIMARY KEY,
@@ -207,8 +256,12 @@ CREATE TABLE IF NOT EXISTS host_settings (
 """
 
 
+# init_db: create every table if absent.
 def init_db() -> None:
     """Create every table if absent. Safe to call on each boot."""
+    # Get a connection.
     conn = get_conn()
+    # executescript runs the whole SQL script.
     conn.executescript(SCHEMA)
+    # Commit it.
     conn.commit()

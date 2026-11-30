@@ -1,12 +1,24 @@
+# =====================================================================================
+# FILE: main.py  -  THE ORIGINAL COMMAND-LINE MENU (the first version, before the web console)
+# =====================================================================================
+# WHAT IT IS: a simple terminal menu that calls the same Python functions the API later wrapped.
+# KEYWORDS: CLI, entry point, specialist agents, orchestrator ('Smart Mode'), auto_ops ('Auto
+# Diagnose & Fix').
+# HOW IT CONNECTS: api.py exposes the same five capabilities over HTTP for the Next.js console.
+# Hide cosmetic deprecation warnings so the menu stays clean.
 import warnings
 warnings.filterwarnings("ignore")   # hides the cosmetic deprecation warnings for a clean menu
 
+# The three specialist agent runners (each returns a text report).
 from agents import run_system_health, run_log_analyzer, run_backup_dr
 
+# The LLM router that picks one specialist from plain English.
 from orchestrator import run_orchestrator
 
+# The diagnose -> decide -> act -> verify LangGraph chain.
 from auto_ops import run_auto_ops
 
+# Print the numbered menu (options 1-3 are single agents, 4 is the router, 5 is the full chain).
 def show_menu():
     print("\n" + "=" * 48)
     print("            IT OPS ASSISTANT HUB")
@@ -18,29 +30,39 @@ def show_menu():
     print("  4. Smart Mode            - just describe what you need")
     print("  5. Auto Diagnose & Fix - find and remediate problems automatically")
 
+# Main loop: show the menu, read a choice, run it, repeat until the process is stopped.
 def main():
     while True:
         show_menu()
+        # input() blocks for a typed choice; strip() removes stray spaces.
         choice = input("\nEnter your choice (1-5): ").strip()
 
+        # Option 1 -> System Health agent (CPU, memory, disk, processes...).
         if choice == "1":
             print("\n[ System Health Agent running... ]\n")
             print(run_system_health())
+        # Option 2 -> Log Analyzer agent.
         elif choice == "2":
             print("\n[ Log Analyzer Agent running... ]\n")
             print(run_log_analyzer())
+        # Option 3 -> Backup & DR agent.
         elif choice == "3":
             print("\n[ Backup & DR Agent running... ]\n")
             print(run_backup_dr())
+        # Option 4 -> 'Smart Mode': the user describes the problem and the LLM router chooses the
+        # agent.
         elif choice == "4":
             request = input("\nWhat do you need? ").strip()
             print("\n[ Orchestrator routing your request... ]\n")
             print(run_orchestrator(request))
+        # Option 5 -> the full diagnose -> decide -> act -> verify chain.
         elif choice == "5":
             print("\n[ Auto Diagnose & Fix running... ]\n")
             print(run_auto_ops())
+        # Any other input just reprints the menu after a hint.
         else:
             print("Invalid choice — please enter 1, 2, 3, or 4.")
 
+# Run only when started as a script (python main.py), not when imported by another module.
 if __name__ == "__main__":
     main()

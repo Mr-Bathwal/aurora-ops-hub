@@ -1,55 +1,115 @@
+# =====================================================================================
+# FILE: agents.py  -  THE THREE SPECIALIST ReAct AGENTS AND THEIR 33 TOOLS (CV keywords)
+# =====================================================================================
+# WHAT IT IS: the model (Groq, Llama 3.3 70B), the TOOLS (plain Python functions the model may call)
+# and three
+# ReAct agents built from them. Read this file in this order:
+#   1) line ~20  `llm`  the one shared model
+#   2) line ~24  @tool functions  = the System Health tools (psutil readings, a fixed allow-list of
+# diagnostics)
+#   3) line ~278 the AST SANDBOX  (_validate_ast + _exec_in)  = how model-written code is made safe
+#   4) line ~552 System Health agent   (18 tools)  READ-ONLY
+#   5) line ~609 Log Analyzer agent     (7 tools)  READ-ONLY + a path guard so it can never read
+# .env
+#   6) line ~863 Backup & DR agent      (8 tools)  the ONLY agent that can change anything
+# KEYWORDS: ReAct (reason + act loop), create_react_agent, @tool (docstring = what the model reads),
+# system
+#           prompt, allow-list, shell=False, AST sandbox, defence in depth, least privilege, self-
+# expanding tools,
+#           Groq, Llama 3.3 70B, temperature 0.
+# NOTE: this module also has Windows-specific pieces (C:\ disk path, a Windows diagnostic menu). The
+# host-aware,
+#       cross-platform path is health_agent.py + probes.py + transport.py.
+# ast: Python's own syntax-tree parser. Used to INSPECT model-written code before running it (the
+# sandbox).
 import ast
+# hashlib: SHA-256 checksums of backup files (integrity manifest).
 import hashlib
+# json: custom-tool storage and backup manifests.
 import json
+# os: files, paths, environment.
 import os
+# platform: OS information exposed to the sandbox.
 import platform
+# re: regular expressions (argument validation, log searching).
 import re
+# shutil: copy and delete folders for the Backup agent.
 import shutil
+# subprocess: runs the allow-listed diagnostic commands.
 import subprocess
+# threading: runs sandboxed code in a thread so it can be timed out.
 import threading
+# types: part of the sandbox helpers.
 import types as _types
+# psutil: cross-platform library that reads CPU, memory, disk, network and processes from the OS.
 import psutil
+# datetime: timestamps, backup ages.
 from datetime import datetime, timedelta
+# dotenv: loads GROQ_API_KEY from the .env file into the environment.
 from dotenv import load_dotenv
+# ChatGroq: LangChain's wrapper for the Groq API (very fast LLM inference).
 from langchain_groq import ChatGroq
+# tool decorator and StructuredTool: turn a Python function into something the model can CALL.
 from langchain_core.tools import tool, StructuredTool
+# Message types: SystemMessage (instructions) and HumanMessage (the question).
 from langchain_core.messages import HumanMessage, SystemMessage
+# create_react_agent: LangGraph's prebuilt ReAct loop.
 from langgraph.prebuilt import create_react_agent
 
+# Read GROQ_API_KEY (and other settings) from .env into the process environment.
 load_dotenv()
+# THE MODEL: Llama 3.3 70B on Groq. temperature=0 makes answers as repeatable as possible. All three
+# agents share this one object.
 llm = ChatGroq(model="llama-3.3-70b-versatile", temperature=0)
 
+# TOOLS: each @tool function below is one thing the model is ALLOWED to do. This list is the agent's
+# whole permission set.
 # ---------- TOOLS the agent is allowed to use ----------
 
+# @tool turns the function into a LangChain tool. The DOCSTRING becomes the description the model
+# reads to decide when to call it.
 @tool
 def get_cpu_usage() -> str:
     """Returns the current CPU usage as a percentage, plus per-core breakdown."""
+    # psutil.cpu_percent(interval=1) measures CPU over 1 s (an instant reading would be
+    # meaningless).
     overall = psutil.cpu_percent(interval=1)
+    # Per-core percentages (interval=None reuses the previous measurement).
     per_core = psutil.cpu_percent(interval=None, percpu=True)
     core_str = ", ".join(f"Core{i}: {v}%" for i, v in enumerate(per_core))
+    # Tools return PLAIN TEXT because that is what goes back into the model's context.
     return f"CPU usage: {overall}% overall | Per-core: [{core_str}]"
 
+# Next tool: memory.
 @tool
 def get_memory_usage() -> str:
     """Returns the current memory (RAM) usage."""
+    # virtual_memory() gives total, used and percent.
     mem = psutil.virtual_memory()
+    # Integer division by 1024**3 converts bytes to gigabytes.
     return f"Memory usage: {mem.percent}% ({mem.used // (1024**3)} GB of {mem.total // (1024**3)} GB used)"
 
+# Next tool: disk usage.
 @tool
 def get_disk_usage() -> str:
     """Returns the current disk usage of the main drive."""
+    # Windows path (C:\). On Linux/macOS this would be '/'. The host-aware version (probes.py)
+    # handles both.
     disk = psutil.disk_usage("C:\\")   # use "/" instead of "C:\\" on Mac/Linux
     return f"Disk usage: {disk.percent}% ({disk.used // (1024**3)} GB of {disk.total // (1024**3)} GB used)"
 
+# Next tool: swap (overflow memory used when RAM is full).
 @tool
 def get_swap_usage() -> str:
     """Returns swap / virtual memory usage. Swap is overflow space used when RAM is full."""
     swap = psutil.swap_memory()
+    # total == 0 means no swap is configured.
     if swap.total == 0:
         return "Swap: not configured on this system."
     return (f"Swap usage: {swap.percent}% "
             f"({swap.used // (1024**2)} MB of {swap.total // (1024**2)} MB used)")
 
+# Next tool: network traffic counters.
 @tool
 def get_network_stats() -> str:
     """Returns network traffic stats: bytes sent/received and any errors or dropped packets."""
@@ -191,33 +251,48 @@ def get_network_interfaces() -> str:
         lines.append(f"{name} [{state_str}]: {', '.join(ips) if ips else 'no IP'}")
     return "Network interfaces:\n" + "\n".join(lines)
 
+# Example of a defensive tool: listening ports and which process owns each.
 @tool
 def get_listening_ports() -> str:
     """Returns all ports currently in LISTEN state and the process name/PID bound to each."""
     try:
+        # net_connections lists sockets; kind='inet' means IPv4 and IPv6.
         conns = psutil.net_connections(kind="inet")
+    # Some OSes need administrator rights to see other processes' sockets: return a clear message
+    # instead of crashing.
     except psutil.AccessDenied:
         return "Access denied — run as administrator to read listening ports."
+    # Keep only sockets in the LISTEN state (servers waiting for connections).
     listening = [c for c in conns if c.status == "LISTEN"]
     if not listening:
         return "No listening ports found."
     lines = []
     for c in listening:
         proc_name = "unknown"
+        # Not every socket has an owning process id.
         if c.pid:
             try:
+                # Look up the process name from its pid.
                 proc_name = psutil.Process(c.pid).name()
+            # The process may have exited or be protected: ignore.
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
         lines.append(f"{c.laddr.ip}:{c.laddr.port} — {proc_name} (pid {c.pid})")
     return f"Listening ports ({len(lines)}):\n" + "\n".join(lines)
 
+# ALLOW-LIST of diagnostic commands (SECURITY). The model can pick a command NAME from this menu but
+# can never type its own command.
 # ---------- Fixed-allowlist diagnostic commands ----------
+# Every entry is an argv LIST, never a shell string, so there is no shell-injection surface.
 # Every entry is a real argv list (never a shell string), so there is no shell-injection
 # surface even for the entries that splice in a caller-supplied, regex-validated argument.
+# Regex for the only extra argument allowed (hostname or IP for ping/nslookup): letters, digits,
+# dot, dash, underscore, 1-64 chars.
 _DIAG_ARG_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 
+# Dictionary: command name -> (argv list, needs_argument?).
 _DIAG_COMMANDS = {
+    # ipconfig /all: full network adapter details (Windows).
     "ipconfig":        (["ipconfig", "/all"], False),
     "netstat":         (["netstat", "-ano"], False),
     "tasklist":        (["tasklist"], False),
@@ -226,6 +301,8 @@ _DIAG_COMMANDS = {
     "route":           (["route", "print"], False),
     "driverquery":     (["driverquery"], False),
     "wifi_status":     (["netsh", "wlan", "show", "interfaces"], False),
+    # A PowerShell call with a FIXED command string: -NoProfile for speed, no user input is ever
+    # spliced in.
     "defender_status": (["powershell", "-NoProfile", "-Command",
                           "Get-MpComputerStatus | Select-Object AntivirusEnabled,"
                           "RealTimeProtectionEnabled,AntivirusSignatureLastUpdated | Format-List"], False),
@@ -233,30 +310,46 @@ _DIAG_COMMANDS = {
     "recent_errors":   (["powershell", "-NoProfile", "-Command",
                           "Get-WinEvent -LogName System -MaxEvents 5 -ErrorAction SilentlyContinue "
                           "| Select-Object TimeCreated,LevelDisplayName,Message | Format-List"], False),
+    # ping and nslookup are the only two that accept an argument, validated by the regex above.
     "ping":            (["ping", "-n", "2"], True),
     "nslookup":        (["nslookup"], True),
 }
 
+# The tool the model uses to run one of the menu commands.
 @tool
+# Two parameters: the command name, and an optional hostname/IP.
 def run_diagnostic_command(command: str, argument: str = "") -> str:
     """Runs a fixed Windows diagnostic command. command: ipconfig, netstat, tasklist,
     systeminfo, arp, route, driverquery, wifi_status, defender_status, firewall_status,
     recent_errors, ping, nslookup. argument: hostname/IP, only for ping/nslookup."""
+    # Look the name up in the allow-list.
     entry = _DIAG_COMMANDS.get(command)
+    # Unknown name: tell the model the valid options.
     if entry is None:
         return f"Unknown command '{command}'. Valid options: {', '.join(sorted(_DIAG_COMMANDS))}."
+    # Unpack the argv list and whether it needs an argument.
     argv, needs_arg = entry
+    # Only ping/nslookup need one.
     if needs_arg:
+        # VALIDATE the argument with the regex before it goes anywhere near a process.
         if not argument or not _DIAG_ARG_RE.match(argument):
             return "This command requires a valid hostname/IP argument (letters, digits, '.', '-', '_' only)."
+        # Append the validated argument as ONE separate argv item (so it cannot become a second
+        # command).
         argv = argv + [argument]
+    # Run it with a 15 s timeout.
     try:
+        # shell=False: no shell parsing. capture_output collects stdout/stderr as text.
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=15, shell=False)
+    # Program not found on this OS.
     except FileNotFoundError:
         return f"Command '{argv[0]}' is not available on this system."
+    # Took longer than 15 s.
     except subprocess.TimeoutExpired:
         return f"'{command}' timed out after 15 seconds."
+    # Combine stdout and stderr.
     output = (proc.stdout or "") + (proc.stderr or "")
+    # Return at most 4,000 characters, so a huge output cannot fill the model's context.
     return output.strip()[:4000] or f"'{command}' produced no output (exit code {proc.returncode})."
 
 @tool
@@ -275,6 +368,8 @@ def get_disk_partitions() -> str:
             lines.append(f"{p.device}: permission denied (likely CD/removable drive)")
     return "Disk partitions:\n" + "\n".join(lines)
 
+# SELF-EXPANDING TOOLS + THE SANDBOX. The agent may WRITE a small Python snippet when no tool fits,
+# and even SAVE it as a new tool. Everything below is how that is made safe.
 # ---------- Self-expanding custom check tools ----------
 #
 # Defense in depth, in order:
@@ -295,49 +390,68 @@ def get_disk_partitions() -> str:
 # they're the right amount of isolation for a single-user local tool. True untrusted/multi-tenant
 # execution would need a real container/VM sandbox (Docker, E2B, gVisor) instead.
 
+# Access to Python's builtins module, used to build the restricted builtins table.
 import builtins as _builtins_mod
+# collections.Counter is handed to snippets as a helper.
 import collections as _collections
 
+# LAYER 4: a cheap SUBSTRING PRE-FILTER. Obvious junk (open(, subprocess, requests...) is rejected
+# before any parsing.
 _BLOCKED = [
     "open(", "__import__(", "subprocess", "os.system", "os.popen",
     "shutil", "requests", "urllib", "http.client", "socket.connect",
     "socket.bind", "eval(", "compile(", "exec(",
 ]
 
+# LAYER 2: the ONLY builtins a snippet may use. Everything else (exec, eval, open, getattr,
+# __import__) is simply not there.
 _ALLOWED_BUILTINS = {
     "len", "str", "int", "float", "bool", "list", "dict", "tuple", "set",
     "sorted", "reversed", "round", "min", "max", "sum", "abs",
     "range", "enumerate", "zip", "isinstance", "type", "print",
     "format", "repr", "any", "all",
 }
+# Build the restricted builtins dictionary from that list.
 _SAFE_BUILTINS = {k: getattr(_builtins_mod, k) for k in _ALLOWED_BUILTINS}
 
+# Environment variable names containing these words are hidden from snippets, because the real
+# environment holds GROQ_API_KEY.
 _SECRET_ENV_MARKERS = ("KEY", "SECRET", "TOKEN", "PASSWORD", "PWD", "CREDENTIAL")
 
 
+# LAYER 3: _SafeOS is a READ-ONLY PROXY for the os module: only inspection helpers exist on it.
 class _SafeOS:
     """Read-only subset of the os module — inspection helpers only, nothing that writes,
     deletes, spawns processes, or touches the raw (secret-bearing) environment."""
+    # os.path is safe (string manipulation).
     path = os.path
     sep = os.sep
     linesep = os.linesep
     name = os.name
+    # cpu_count, getcwd, listdir, getlogin and walk are read-only.
     cpu_count = staticmethod(os.cpu_count)
     getcwd = staticmethod(os.getcwd)
     listdir = staticmethod(os.listdir)
     getlogin = staticmethod(os.getlogin)
     walk = staticmethod(os.walk)
 
+    # A property, so `os.environ` is computed on access.
     @property
+    # Returns a COPY of the environment, never the real one.
     def environ(self) -> dict:
         return {
+            # Keep only variables whose names do NOT contain KEY, SECRET, TOKEN, PASSWORD, PWD or
+            # CREDENTIAL.
             k: v for k, v in os.environ.items()
             if not any(marker in k.upper() for marker in _SECRET_ENV_MARKERS)
         }
 
 
+# One shared instance of the proxy.
 _safe_os = _SafeOS()
 
+# The GLOBALS a snippet starts with: restricted builtins plus psutil, the safe os, platform,
+# datetime, re and Counter. No imports are allowed, so these are all it gets.
 _SAFE_GLOBALS: dict = {
     "__builtins__": _SAFE_BUILTINS,
     "psutil":   psutil,
@@ -348,6 +462,8 @@ _SAFE_GLOBALS: dict = {
     "Counter":  _collections.Counter,
 }
 
+# Names that must never resolve inside a snippet (exec, eval, open, getattr, vars...). Catches
+# tricks like comprehensions or shadowed names.
 # Names that must never resolve inside a snippet even though they aren't builtins we handed
 # out — catches attempts to reach them via comprehension tricks or shadowed imports.
 _BLOCKED_NAMES = {
@@ -356,6 +472,9 @@ _BLOCKED_NAMES = {
     "memoryview", "__builtins__",
 }
 
+# LAYER 1 (the REAL boundary): a DENY-BY-DEFAULT ALLOW-LIST of syntax-tree node types. Anything not
+# listed (imports, function/class definitions, with, global, lambda, try-finally tricks...) is
+# rejected.
 _ALLOWED_AST_NODES = (
     ast.Module, ast.Expr, ast.Assign, ast.AugAssign, ast.AnnAssign,
     ast.Load, ast.Store, ast.Name, ast.Constant, ast.Call, ast.Attribute,
@@ -371,68 +490,103 @@ _ALLOWED_AST_NODES = (
 )
 
 
+# _validate_ast: returns an error text if the snippet does anything outside the allowed subset,
+# otherwise None.
 def _validate_ast(code: str) -> str | None:
     """Returns an error string if the snippet does anything outside the allowed subset,
     or None if it's clean. This is the actual security boundary, not the substring list."""
+    # Parse the model's code into a syntax tree WITHOUT running it.
     try:
         tree = ast.parse(code, mode="exec")
+    # Invalid Python: report the syntax error.
     except SyntaxError as exc:
         return f"syntax error: {exc}"
+    # Walk every node in the tree.
     for node in ast.walk(tree):
+        # No imports at all.
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             return "imports are not allowed"
+        # No defining functions, classes or lambdas.
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
             return "defining functions/classes/lambdas is not allowed"
+        # No `with` statements (no file or resource handling).
         if isinstance(node, (ast.With, ast.AsyncWith)):
             return "'with' statements are not allowed"
+        # No global, nonlocal or del.
         if isinstance(node, (ast.Global, ast.Nonlocal, ast.Delete)):
             return "global/nonlocal/del are not allowed"
+        # No attribute whose name starts with two underscores. This blocks the classic sandbox
+        # escape ().__class__.__base__.__subclasses__().
         if isinstance(node, ast.Attribute) and node.attr.startswith("__"):
             return f"access to dunder attribute '{node.attr}' is not allowed"
+        # No use of the blocked names (exec, eval, open, getattr...).
         if isinstance(node, ast.Name) and node.id in _BLOCKED_NAMES:
             return f"use of '{node.id}' is not allowed"
+        # Finally: the node type must be on the allow-list, otherwise reject.
         if not isinstance(node, _ALLOWED_AST_NODES):
             return f"disallowed syntax: {type(node).__name__}"
+    # Clean: return None (no error).
     return None
 
 
+# _exec_in: the ONE function that runs a snippet. Every domain (health, log, backup) goes through
+# it, so the security boundary has a single implementation to keep correct.
 def _exec_in(code: str, sandbox_globals: dict, blocked: list, timeout: int = 10) -> str:
     """Run code string safely against a *specific* domain's globals/blocklist: substring
     pre-filter, AST validation, restricted globals, timeout. Shared by every domain's sandbox
     so the security boundary only has one implementation to keep correct."""
+    # Run the substring pre-filter first (cheap).
     for pat in blocked:
         if pat in code:
             return f"Safety check failed: '{pat}' is not allowed."
+    # Then the AST validation (the real check).
     ast_error = _validate_ast(code)
     if ast_error:
         return f"Safety check failed: {ast_error}."
+    # A small box shared with the worker thread to carry back the result or the error.
     box: dict = {"result": None, "error": None}
 
+    # Inner function that actually executes the code.
     def _run() -> None:
         try:
+            # Local namespace for the snippet's variables.
             local: dict = {}
+            # exec runs the validated code with a COPY of the safe globals (so globals stay clean).
+            # This is the only exec in the project and the code reaching it has passed all earlier
+            # layers.
             exec(code, dict(sandbox_globals), local)  # copy so globals stay clean
+            # The snippet must leave its answer in a variable called `result`.
             box["result"] = local.get(
                 "result",
                 "Code ran but no 'result' variable was set. Add: result = '…' at the end.",
             )
+        # Any runtime error is captured, not raised.
         except Exception as exc:
             box["error"] = str(exc)
 
+    # LAYER 5: run in a DAEMON THREAD so it can be abandoned if it hangs.
     t = threading.Thread(target=_run, daemon=True)
     t.start()
+    # Wait at most `timeout` seconds (10 by default).
     t.join(timeout=timeout)
+    # Still alive after the timeout: a runaway loop.
     if t.is_alive():
         return "Custom check timed out after 10 seconds."
+    # The snippet raised an error: report it as text to the model.
     if box["error"]:
         return f"Custom check error: {box['error']}"
+    # Success: return the result as text.
     return str(box["result"])
 
 
+# Project folder path, used to find the saved-tools JSON files.
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+# Tool names must be short_snake_case, so a saved name can never smuggle in anything odd.
 _TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
 
+# _make_custom_tool_kit: a FACTORY that builds one domain's trio of tools (run, save, list) plus a
+# startup loader. It lets each agent grow its OWN tool library independently.
 def _make_custom_tool_kit(
     file_name: str,
     sandbox_globals: dict,
@@ -447,11 +601,17 @@ def _make_custom_tool_kit(
     by their own JSON file and their own sandbox globals — but sharing the same _exec_in security
     boundary as every other domain. This is what lets each agent (System Health, Log Analyzer,
     Backup & DR) grow its own tool library independently instead of one shared, ever-growing bag."""
+    # Where this domain's saved tools are stored (a JSON file).
     custom_file = os.path.join(_PROJECT_ROOT, file_name)
+    # This domain's blocklist: the common one plus any extra patterns.
     blocked = _BLOCKED + list(extra_blocked)
 
+    # Tool 1: run_custom_check - execute a snippet right now.
     def run_custom_check(python_code: str) -> str:
+        # Delegates to the shared _exec_in boundary.
         return _exec_in(python_code, sandbox_globals, blocked)
+    # The tool's DESCRIPTION (what the model reads): no import statements, no dunder attributes, the
+    # answer must be stored in `result`.
     run_custom_check.__doc__ = (
         f"Execute a custom Python check when no built-in tool covers the request. "
         f"{available_desc} are already available as globals — do NOT write import statements, "
@@ -459,17 +619,23 @@ def _make_custom_tool_kit(
         f"its answer in a variable named 'result'."
     )
 
+    # Tool 2: save_custom_tool - keep a useful snippet as a permanent new tool.
     def save_custom_tool(name: str, description: str, code: str) -> str:
+        # Validate the name.
         if not _TOOL_NAME_RE.match(name):
             return "Cannot save: name must be short_snake_case (letters, digits, underscore, starting with a letter)."
+        # Do not let a custom tool replace a built-in one.
         if name in reserved_names:
             return f"Cannot save: '{name}' is already a built-in tool name — pick a different name."
+        # The same substring checks apply when SAVING, so unsafe code is never stored.
         for pat in blocked:
             if pat in code:
                 return f"Cannot save: '{pat}' is not allowed."
+        # And the same AST validation applies when saving.
         ast_error = _validate_ast(code)
         if ast_error:
             return f"Cannot save: {ast_error}."
+        # Load the existing saved tools.
         existing: dict = {}
         if os.path.exists(custom_file):
             try:
@@ -477,12 +643,15 @@ def _make_custom_tool_kit(
                     existing = json.load(fh)
             except Exception:
                 pass
+        # Add the new tool (description + code).
         existing[name] = {"description": description, "code": code}
+        # Write the JSON file back.
         try:
             with open(custom_file, "w", encoding="utf-8") as fh:
                 json.dump(existing, fh, indent=2)
         except Exception as exc:
             return f"Failed to save: {exc}"
+        # It auto-loads on the next server restart.
         return f"Custom tool '{name}' saved. It will auto-load on the next server restart."
     save_custom_tool.__doc__ = (
         "Permanently save a new check so it auto-loads on every future server start. "
@@ -490,6 +659,7 @@ def _make_custom_tool_kit(
         "name. description: one sentence. code: same rules as the run tool, must set 'result'."
     )
 
+    # Tool 3: list_custom_tools - show what has been saved.
     def list_custom_tools() -> str:
         if not os.path.exists(custom_file):
             return "No custom tools saved yet."
@@ -506,6 +676,7 @@ def _make_custom_tool_kit(
         return "\n".join(lines)
     list_custom_tools.__doc__ = "List all permanently saved custom tools in this domain."
 
+    # load_startup_tools: at server start, rebuild saved snippets into real tools.
     def load_startup_tools() -> list:
         """At startup: read this domain's JSON file and return LangChain Tool objects."""
         if not os.path.exists(custom_file):
@@ -516,27 +687,37 @@ def _make_custom_tool_kit(
         except Exception:
             return []
         loaded = []
+        # Each saved entry becomes a StructuredTool.
         for tool_name, info in saved.items():
             code = info["code"]
             desc = info["description"]
 
+            # A closure so each tool keeps its OWN code string (avoids the late-binding bug in
+            # loops).
             def _make(c: str):
+                # The tool body: run the saved code through the same sandbox.
                 def _fn() -> str:
                     return _exec_in(c, sandbox_globals, blocked)
                 return _fn
 
+            # Register it as a LangChain tool with the saved description.
             loaded.append(StructuredTool.from_function(func=_make(code), name=tool_name, description=desc))
         return loaded
 
+    # Wrap the three functions as tools with their descriptions.
     run_tool = StructuredTool.from_function(func=run_custom_check, name=run_name, description=run_custom_check.__doc__)
     save_tool = StructuredTool.from_function(func=save_custom_tool, name=save_name, description=save_custom_tool.__doc__)
     list_tool = StructuredTool.from_function(func=list_custom_tools, name=list_name, description=list_custom_tools.__doc__)
+    # Return the three tools, the loader and the file path.
     return run_tool, save_tool, list_tool, load_startup_tools, custom_file
 
 
+# Create the SYSTEM HEALTH domain's kit. `sandbox_globals` gives it
+# psutil/os/platform/datetime/re/Counter.
 run_custom_check, save_custom_tool, list_custom_tools, _load_custom_tools, _CUSTOM_TOOLS_FILE = _make_custom_tool_kit(
     file_name="custom_tools.json",
     sandbox_globals=_SAFE_GLOBALS,
+    # reserved_names: built-in tool names that a saved tool may not reuse.
     reserved_names={
         "get_cpu_usage", "get_memory_usage", "get_disk_usage", "get_swap_usage",
         "get_network_stats", "get_active_connections", "get_top_processes",
@@ -549,9 +730,12 @@ run_custom_check, save_custom_tool, list_custom_tools, _load_custom_tools, _CUST
     available_desc="psutil, os, platform, datetime, re, Counter",
 )
 
+# --- THE SYSTEM HEALTH AGENT (read-only): 18 built-in tools plus the custom-tool trio ---
 # ---------- The System Health agent ----------
+# Rebuild any previously saved custom tools at startup.
 _startup_custom_tools = _load_custom_tools()
 
+# The complete list of tools this agent may call.
 health_tools = [
     get_cpu_usage,
     get_memory_usage,
@@ -574,10 +758,16 @@ health_tools = [
     run_custom_check,
     save_custom_tool,
     list_custom_tools,
+    # Plus the saved custom tools.
     *_startup_custom_tools,
 ]
+# BUILD THE ReAct AGENT: create_react_agent(model, tools) returns a compiled LangGraph loop: the
+# model THINKS, CALLS a tool, READS the result, repeats, then answers.
 system_health_agent = create_react_agent(llm, health_tools)
 
+# THE SYSTEM PROMPT: tells the agent to pick in order (1 built-in tool, 2 allow-listed diagnostics,
+# 3 a custom check), when to save a tool, and to flag > 85% as WARNING and > 95% as CRITICAL. (The
+# host-aware agent in health_agent.py takes severity from CODE instead.)
 HEALTH_SYSTEM_PROMPT = (
     "You are a System Health monitoring agent. Never refuse a check for lack of a tool — "
     "pick in this order: "
@@ -594,18 +784,26 @@ HEALTH_SYSTEM_PROMPT = (
     "End every report with overall status: HEALTHY / WARNING / CRITICAL."
 )
 
+# run_system_health: runs the agent for the CLI menu and the orchestrator.
 def run_system_health(query: str = "Check the system health and give me a full report."):
+    # try/except so a model or network problem returns text instead of crashing.
     try:
+        # agent.invoke({'messages': [...]}) runs the whole ReAct loop.
         result = system_health_agent.invoke({
             "messages": [
+                # The system message (rules) goes first.
                 SystemMessage(content=HEALTH_SYSTEM_PROMPT),
+                # Then the operator's question.
                 HumanMessage(content=query)
             ]
         })
+    # Any failure (rate limit, malformed tool call) becomes a readable message.
     except Exception as exc:
         return f"The agent hit an error mid-run and couldn't finish this request: {exc}"
+    # The last message in the history is the agent's final answer.
     return result["messages"][-1].content
 
+# --- THE LOG ANALYZER AGENT (read-only) ---
 # ---------- TOOLS for the Log Analyzer agent ----------
 #
 # Every log tool reads file *content* straight into the LLM's context — unlike the System
@@ -613,35 +811,51 @@ def run_system_health(query: str = "Check the system health and give me a full r
 # through _safe_log_path: no absolute paths, no '..' escapes out of the project directory, and no
 # filenames that look like secrets/config (env, key, secret, credential, password, token). Without
 # this, a plain `read_log_file('.env')` would have handed GROQ_API_KEY straight to the model.
+# Logs may only be read from the project folder.
 _LOG_ROOT = _PROJECT_ROOT
+# File names containing these words are refused (they look like secrets).
 _SECRET_FILENAME_MARKERS = ("env", "secret", "credential", "password", "pwd", "token", "key")
 
 
+# _safe_log_path: the PATH GUARD every log tool calls first.
 def _safe_log_path(filename: str):
     """Resolves filename against the project root. Returns (path, None) or (None, error_message)."""
+    # Reject empty names, absolute paths and null bytes.
     if not filename or os.path.isabs(filename) or "\x00" in filename:
         return None, f"Access denied: '{filename}' must be a relative path within the project."
+    # normpath collapses '..' segments so escapes are visible.
     candidate = os.path.normpath(os.path.join(_LOG_ROOT, filename))
+    # After normalising, the path must still be INSIDE the project folder.
     if candidate != _LOG_ROOT and not candidate.startswith(_LOG_ROOT + os.sep):
         return None, "Access denied: path escapes the project directory."
+    # Just the file name, lower-case.
     base = os.path.basename(candidate).lower()
+    # The name without its extension.
     stem = base.rsplit(".", 1)[0]
+    # Hidden files and secret-looking names (env, key, token, password...) are refused. Without
+    # this, read_log_file('.env') would hand the API key to the model.
     if base.startswith(".") or any(m in stem for m in _SECRET_FILENAME_MARKERS):
         return None, f"Access denied: '{filename}' looks like a secret/config file, not a log."
+    # Must exist and be a regular file.
     if not os.path.isfile(candidate):
         return None, f"File '{filename}' not found."
+    # Return the safe absolute path and no error.
     return candidate, None
 
 
+# Example log tool: read the most recent lines of a file.
 @tool
 def read_log_file(filename: str) -> str:
     """Reads a log file and returns its most recent lines. Input is the log file name
     (relative to the project directory — no absolute paths, no '..')."""
+    # Always resolve through the guard first.
     path, err = _safe_log_path(filename)
+    # If the guard refused, return its message to the model.
     if err:
         return err
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         lines = f.readlines()
+    # Keep only the last 100 lines so the model's context is not overloaded.
     return "".join(lines[-100:])   # keep only the last 100 lines so we don't overload the model
 
 @tool
@@ -804,7 +1018,9 @@ _LOG_SAFE_GLOBALS: dict = {
 )
 _startup_log_custom_tools = _load_log_custom_tools()
 
+# --- BUILD THE LOG ANALYZER AGENT ---
 # ---------- The Log Analyzer agent ----------
+# Its tools: 7 built-in log tools plus the custom-check trio.
 log_tools = [
     read_log_file,
     list_log_files,
@@ -818,8 +1034,11 @@ log_tools = [
     list_custom_log_tools,
     *_startup_log_custom_tools,
 ]
+# ReAct agent built from the same shared `llm` and these tools.
 log_analyzer_agent = create_react_agent(llm, log_tools)
 
+# Its system prompt: pick built-in tools first, the custom check as a catch-all, always count errors
+# and warnings, list the most important issues in plain English.
 LOG_SYSTEM_PROMPT = (
     "You are a Log Analyzer agent. Never refuse a request for lack of a tool — pick in order: "
     "1. A built-in tool if one covers it (read_log_file, list_log_files, tail_log_file, "
@@ -834,6 +1053,8 @@ LOG_SYSTEM_PROMPT = (
     "what to look into. Keep it concise."
 )
 
+# run_log_analyzer: used by the chain and the orchestrator. `request` carries the operator's own
+# words.
 def run_log_analyzer(filename="sample.log", request: str | None = None):
     """Analyse a log file. `request` is what the operator actually asked, when there is one.
 
@@ -842,24 +1063,33 @@ def run_log_analyzer(filename="sample.log", request: str | None = None):
     task would let 'is the disk ok?' produce a run that never opens the log at all. Given as
     context, it steers which findings get emphasised without changing what gets inspected.
     """
+    # The base task: analyse the log file.
     task = f"Analyze the log file named '{filename}' and give me a summary."
+    # If the operator typed something, add it as CONTEXT (not a replacement) so the agent still does
+    # the same job.
     if request and request.strip():
+        # Appended context: lead with what speaks to the operator's problem; say so plainly if
+        # nothing relates.
         task += (
             f"\n\nThe operator described the problem this way: \"{request.strip()}\"\n"
             "Lead with whatever in the log speaks to that, then cover the rest. "
             "If nothing in the log relates to it, say so plainly rather than inventing a link."
         )
+    # Run the agent.
     try:
+        # The same invoke pattern as the other agents.
         result = log_analyzer_agent.invoke({
             "messages": [
                 SystemMessage(content=LOG_SYSTEM_PROMPT),
                 HumanMessage(content=task)
             ]
         })
+    # Fail soft with a readable message.
     except Exception as exc:
         return f"The agent hit an error mid-run and couldn't finish this request: {exc}"
     return result["messages"][-1].content
 
+# --- THE BACKUP & DR AGENT (the ONLY agent that can change anything) ---
 # ---------- TOOLS for the Backup & DR agent ----------
 #
 # DR best practice (3-2-1-1-0: multiple copies, verified integrity, zero errors on restore test)
@@ -870,10 +1100,13 @@ def run_log_analyzer(filename="sample.log", request: str | None = None):
 # read-only reporting does. Least-privilege agent design: separate the tools that can act from
 # the tools that can only observe, and never let free-form generated code be the one taking the
 # destructive action.
+# Folder where backups are written.
 _BACKUPS_DIR = "backups"
+# Name of the checksum manifest stored inside each backup.
 _MANIFEST_NAME = "_manifest.json"
 
 
+# _hash_file: SHA-256 of a file, read in 64 KB chunks so big files never fill memory.
 def _hash_file(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -882,6 +1115,7 @@ def _hash_file(path: str) -> str:
     return h.hexdigest()
 
 
+# _backup_dirs: list existing backups, newest first.
 def _backup_dirs() -> list:
     if not os.path.isdir(_BACKUPS_DIR):
         return []
@@ -893,42 +1127,55 @@ def _backup_dirs() -> list:
     )
 
 
+# create_backup: the tool that makes a timestamped copy PLUS a checksum manifest. A backup nobody
+# verified is not a backup.
 @tool
 def create_backup(source_folder: str) -> str:
     """Creates a timestamped backup copy of a folder into a 'backups' directory, plus a
     checksum manifest used later by verify_backup_integrity. Input is the source folder name."""
+    # The source folder must exist.
     if not os.path.isdir(source_folder):
         return f"Error: source folder '{source_folder}' not found."
+    # Create the backups folder if needed.
     os.makedirs(_BACKUPS_DIR, exist_ok=True)
+    # Timestamp with microseconds, so names are always unique.
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")   # microseconds = always unique
     dest = os.path.join(_BACKUPS_DIR, f"backup_{timestamp}")
     try:
+        # copytree copies the whole folder.
         shutil.copytree(source_folder, dest)
     except FileExistsError:
         return "A backup with this name already exists. Skipped to avoid overwriting."
+    # Build the manifest: one SHA-256 and size per file.
     files = {}
     for root, _, filenames in os.walk(dest):
         for fn in filenames:
             full = os.path.join(root, fn)
             rel = os.path.relpath(full, dest)
             files[rel] = {"sha256": _hash_file(full), "size": os.path.getsize(full)}
+    # Manifest = source path, creation time and the file table.
     manifest = {
         "source": os.path.abspath(source_folder),
         "created": datetime.now().isoformat(),
         "files": files,
     }
+    # Write the manifest as JSON next to the data.
     with open(os.path.join(dest, _MANIFEST_NAME), "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=2)
     return f"Backup created at '{dest}' with {len(files)} file(s), checksummed for later verification."
 
+# check_dr_status: how recent is the newest backup?
 @tool
 def check_dr_status() -> str:
     """Checks disaster-recovery status by finding the most recent backup and how old it is."""
     backups = _backup_dirs()
     if not backups:
+        # No backups at all: AT RISK.
         return "DR status: AT RISK — no backups exist yet."
     latest = backups[0]
+    # Age of the newest backup in hours.
     age_hours = (datetime.now().timestamp() - os.path.getmtime(os.path.join(_BACKUPS_DIR, latest))) / 3600
+    # HEALTHY if under 24 hours old, otherwise AT RISK.
     status = "HEALTHY" if age_hours < 24 else "AT RISK (last backup over 24h old)"
     return f"Most recent backup: {latest} ({age_hours:.1f} hours ago). Total backups: {len(backups)}. DR status: {status}."
 
@@ -1001,6 +1248,7 @@ def verify_backup_integrity(backup_name: str) -> str:
         parts.append(f"Checksum mismatch ({len(corrupted)}): {', '.join(corrupted[:10])}")
     return " ".join(parts)
 
+# restore_backup: a DESTRUCTIVE tool, so it has guards.
 @tool
 def restore_backup(backup_name: str, destination_folder: str) -> str:
     """Restores a backup's files into destination_folder. Refuses to overwrite an existing
@@ -1008,8 +1256,11 @@ def restore_backup(backup_name: str, destination_folder: str) -> str:
     src = os.path.join(_BACKUPS_DIR, backup_name)
     if not os.path.isdir(src):
         return f"Backup '{backup_name}' not found."
+    # SAFETY: refuses to restore into a folder that already has files, so it can never overwrite
+    # current data.
     if os.path.exists(destination_folder) and os.listdir(destination_folder):
         return f"Refusing to restore: '{destination_folder}' already exists and is not empty."
+    # Copy the backup back, ignoring the manifest file.
     shutil.copytree(
         src, destination_folder, dirs_exist_ok=True,
         ignore=shutil.ignore_patterns(_MANIFEST_NAME),
@@ -1017,16 +1268,20 @@ def restore_backup(backup_name: str, destination_folder: str) -> str:
     file_count = sum(len(fs) for _, _, fs in os.walk(destination_folder))
     return f"Restored {file_count} file(s) from '{backup_name}' into '{destination_folder}'."
 
+# cleanup_old_backups: deletes old backups to free space.
 @tool
 def cleanup_old_backups(keep_latest: int = 5) -> str:
     """Deletes the oldest backups beyond keep_latest, freeing disk space. Always keeps at least
     1 backup no matter what's requested — this can never wipe out every backup."""
+    # SAFETY: always keeps at least ONE backup, whatever number is requested.
     keep = max(1, keep_latest)
     backups = _backup_dirs()   # newest first
+    # Everything beyond the newest `keep` backups.
     to_delete = backups[keep:]
     if not to_delete:
         return f"Nothing to clean up — {len(backups)} backup(s), keeping {keep}."
     for name in to_delete:
+        # shutil.rmtree deletes a backup folder.
         shutil.rmtree(os.path.join(_BACKUPS_DIR, name))
     return f"Deleted {len(to_delete)} old backup(s): {', '.join(to_delete)}. Kept the {keep} most recent."
 
@@ -1068,7 +1323,10 @@ _BACKUP_SAFE_GLOBALS: dict = {
 )
 _startup_backup_custom_tools = _load_backup_custom_tools()
 
+# --- BUILD THE BACKUP & DR AGENT ---
 # ---------- The Backup & DR agent ----------
+# 8 built-in tools (some act: create, restore, cleanup) plus read-only custom checks. LEAST
+# PRIVILEGE: nothing that writes, restores or deletes ever goes through the self-expanding sandbox.
 backup_tools = [
     create_backup,
     check_dr_status,
@@ -1083,8 +1341,11 @@ backup_tools = [
     list_custom_backup_tools,
     *_startup_backup_custom_tools,
 ]
+# ReAct agent from the shared model and these tools.
 backup_dr_agent = create_react_agent(llm, backup_tools)
 
+# System prompt: the custom check is READ-ONLY reporting only; actions must use the dedicated tools;
+# a general check = create a backup, verify integrity, then check DR status.
 BACKUP_SYSTEM_PROMPT = (
     "You are a Backup & Disaster Recovery agent. Never refuse a request for lack of a tool — "
     "pick in order: "
@@ -1100,16 +1361,20 @@ BACKUP_SYSTEM_PROMPT = (
     "and report clearly whether the system is protected. Keep it concise."
 )
 
+# run_backup_dr: used by the chain's ACT step and by the orchestrator.
 def run_backup_dr(source_folder="data", request: str | None = None):
     """Back up and report on DR posture. `request` carries the operator's own words, when the
     caller has them — same reasoning as run_log_analyzer: it colours the report, it does not
     replace the job."""
+    # The base task: back up the folder, then check DR status.
     task = f"Back up the folder '{source_folder}', then check our disaster recovery status."
+    # Add the operator's words as context if given.
     if request and request.strip():
         task += (
             f"\n\nContext — the operator reported: \"{request.strip()}\"\n"
             "Say whether what you find bears on that."
         )
+    # Run the agent.
     try:
         result = backup_dr_agent.invoke({
             "messages": [
@@ -1117,6 +1382,7 @@ def run_backup_dr(source_folder="data", request: str | None = None):
                 HumanMessage(content=task)
             ]
         })
+    # Fail soft with a readable message.
     except Exception as exc:
         return f"The agent hit an error mid-run and couldn't finish this request: {exc}"
     return result["messages"][-1].content
