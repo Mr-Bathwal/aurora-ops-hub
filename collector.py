@@ -1,23 +1,19 @@
 # =====================================================================================
 # FILE: collector.py  -  BACKGROUND METRIC COLLECTION (a thread inside the API)
 # =====================================================================================
-# KEYWORDS: daemon THREAD, threading.Event (stop signal), interval loop (5 minutes), per-host
-# failure isolation,
-#           never-die loop, monotonic clock, retention pruning (once a day), status endpoint
-# (visible failure).
 # WHY INSIDE THE API: an external cron job is a second thing to install and forget; a monitoring
 # product that does
 # not collect its own telemetry does not deserve the name. It records history so trends can answer
 # 'is this normal?'.
-# CROSS-Q (brief): WHY a daemon thread inside the API and not an external cron job?  A: a monitoring
-# product whose monitoring depends on someone remembering to configure cron will eventually not be
-# monitoring. WHY isolate each host's failure?  A: one unreachable host must never stop the others
-# from being sampled (the error is recorded against that host). WHY a minimum interval and a stop
-# Event?  A: protect against a tiny interval hammering hosts, and allow a clean shutdown. WHY prune
-# once a day?  A: the metrics table would otherwise grow forever. WHY SQLite WAL is OK for
-# concurrent writers here?  A: the collector and the API write through the same short transactions.
-# HONEST NOTES: with several uvicorn workers each process would run its own collector (multiplying
-# writes) - run one worker or set ITOPS_COLLECT=0 on all but one; default interval 5 minutes
+# DESIGN NOTE: WHY a daemon thread inside the API and not an external cron job? A monitoring product
+# whose monitoring depends on someone remembering to configure cron will eventually not be
+# monitoring. WHY isolate each host's failure? One unreachable host must never stop the others from
+# being sampled (the error is recorded against that host). WHY a minimum interval and a stop Event?
+# Protect against a tiny interval hammering hosts, and allow a clean shutdown. WHY prune once a day?
+# The metrics table would otherwise grow forever. WHY SQLite WAL is OK for concurrent writers here?
+# The collector and the API write through the same short transactions.
+# NOTES: with several uvicorn workers each process would run its own collector (multiplying writes)
+# - run one worker or set ITOPS_COLLECT=0 on all but one; default interval 5 minutes
 # (ITOPS_COLLECT_INTERVAL, minimum 30 s).
 """Background metric collection.
 

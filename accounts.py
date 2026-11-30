@@ -1,24 +1,19 @@
 # =====================================================================================
 # FILE: accounts.py  -  USERS, ORGS, SESSIONS AND THE AUTHENTICATION DEPENDENCIES
 # =====================================================================================
-# KEYWORDS: org-scoped data (multi-tenancy), Principal (who is calling), OPAQUE SESSION TOKEN (only
-# its SHA-256
-#           is stored), session TTL 14 days, revocation (revoked flag), FastAPI dependency injection
-#           (current_principal -> current_user / current_agent), dummy-verify timing defence, 401 vs
-# 403.
 # TWO KINDS OF CALLER: a human with a session cookie, and an enrolled agent with a Bearer agent key.
-# CROSS-Q (brief): WHY everything scoped to an org, not a user?  A: the customer is a team; a
-# user_id column would later have to become org_id everywhere (see the docstring). WHY a Principal
-# class with user OR agent?  A: one auth dependency serves both human sessions and enrolled agents;
-# routes then require user-only (current_user) or agent-only (current_agent). WHY a session cookie
-# AND bearer support?  A: browsers want an HttpOnly cookie (not readable by JavaScript/XSS); scripts
-# and agents need a header. WHY store only the digest of the token?  A: a stolen database can't be
-# replayed as live sessions. WHY the dummy verify for unknown emails?  A: equalises timing so
-# response time can't reveal which emails exist. WHY 401 vs 403?  A: 401 = not authenticated, 403 =
-# authenticated but not allowed (e.g. an agent calling a user route).
-# HONEST NOTES: no login rate-limiting or lockout is implemented here; expired sessions are rejected
-# but this file has no cleanup job deleting old rows; registration is open (every signup creates its
-# own new org and admin).
+# DESIGN NOTE: WHY everything scoped to an org, not a user? The customer is a team; a user_id column
+# would later have to become org_id everywhere (see the docstring). WHY a Principal class with user
+# OR agent? One auth dependency serves both human sessions and enrolled agents; routes then require
+# user-only (current_user) or agent-only (current_agent). WHY a session cookie AND bearer support?
+# Browsers want an HttpOnly cookie (not readable by JavaScript/XSS); scripts and agents need a
+# header. WHY store only the digest of the token? A stolen database can't be replayed as live
+# sessions. WHY the dummy verify for unknown emails? Equalises timing so response time can't reveal
+# which emails exist. WHY 401 vs 403? 401 = not authenticated, 403 = authenticated but not allowed
+# (e.g. an agent calling a user route).
+# NOTES: no login rate-limiting or lockout is implemented here; expired sessions are rejected but
+# this file has no cleanup job deleting old rows; registration is open (every signup creates its own
+# new org and admin).
 """Users, orgs and sessions — registration, login, and the dependency every protected route
 hangs off.
 

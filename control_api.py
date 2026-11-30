@@ -8,25 +8,19 @@
 # snapshot / trends / series / thresholds (NO LLM), the AGENT'S OWN channel (enrol, poll jobs, post
 # results),
 # the runs history, the collector status and /health.
-# KEYWORDS: APIRouter, Depends (dependency injection: current_user / current_agent), Pydantic
-# schemas, org scoping
-#           (multi-tenancy), HttpOnly SameSite cookie, enrolment, job claim (conditional UPDATE),
-# audit trail (runs),
-#           404 for another org's host, 502 when a host cannot be reached.
 # TWO KINDS OF CALLER: a USER (browser cookie) and an AGENT (Bearer key). The dependencies keep them
 # apart.
-# CROSS-Q (brief): WHY a separate control-plane router?  A: the original demo endpoints (api.py)
-# stay untouched while everything NEW (accounts, hosts, enrolment, runs, metrics) is authenticated
-# from day one; ITOPS_REQUIRE_AUTH=1 later closes the legacy routes too. WHY org scoping on every
-# query (get_host(org_id, host_id))?  A: a host id from another tenant must look like 'not found'
-# (404), so there is no cross-tenant leak. WHY 502 for transport errors?  A: Bad Gateway = our API
-# is fine but the upstream host (SSH/agent) failed. WHY jobs claimed with a conditional UPDATE?  A:
-# atomic - two agents racing can't both win the same job. WHY lazy imports (health_agent, metrics,
-# collector)?  A: they import api.py at start-up; importing them inside the function breaks the
-# circular import.
-# HONEST NOTES: the legacy routes are OPEN by default (secure mode is opt-in); the lists here have
-# simple caps (e.g. runs limited to 1-500) but no pagination cursor; /api/health reports whether
-# auth and the production encryption key are actually enabled so a weak deployment is visible.
+# DESIGN NOTE: WHY a separate control-plane router? The original demo endpoints (api.py) stay
+# untouched while everything NEW (accounts, hosts, enrolment, runs, metrics) is authenticated from
+# day one; ITOPS_REQUIRE_AUTH=1 later closes the legacy routes too. WHY org scoping on every query
+# (get_host(org_id, host_id))? A host id from another tenant must look like 'not found' (404), so
+# there is no cross-tenant leak. WHY 502 for transport errors? Bad Gateway = our API is fine but the
+# upstream host (SSH/agent) failed. WHY jobs claimed with a conditional UPDATE? Atomic - two agents
+# racing can't both win the same job. WHY lazy imports (health_agent, metrics, collector)? They
+# import api.py at start-up; importing them inside the function breaks the circular import.
+# NOTES: the legacy routes are OPEN by default (secure mode is opt-in); the lists here have simple
+# caps (e.g. runs limited to 1-500) but no pagination cursor; /api/health reports whether auth and
+# the production encryption key are actually enabled so a weak deployment is visible.
 """Control-plane routes: accounts, hosts, agent enrolment, and the run history.
 
 Mounted as a router on the existing app rather than replacing it. The legacy single-machine

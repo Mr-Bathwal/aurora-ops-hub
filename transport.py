@@ -1,6 +1,5 @@
 # =====================================================================================
-# FILE: transport.py  -  THE "3-MODE TRANSPORT LAYER (local, SSH, outbound-polling agent daemon)"
-# (CV keyword)
+# FILE: transport.py - THE "3-MODE TRANSPORT LAYER (local, SSH, outbound-polling agent daemon)"
 # =====================================================================================
 # WHAT IT IS: the SEAM between the agents' tools and the machine being inspected. The tools never
 # know
@@ -14,23 +13,18 @@
 #   AgentTransport  THEY connect out to us. A small daemon (itops_agent.py) POLLS this server every
 # 3 s, so it
 #                   crosses NAT and outbound-only firewalls. No inbound port is ever opened.
-# KEYWORDS: abstraction / seam, polymorphism (base class Transport + 3 subclasses), factory
-# (transport_for),
-#           pull vs push-pull, job queue in SQLite, blocking wait + timeout, NAT / firewall,
-# paramiko, psutil.
-# CROSS-Q (brief): WHY a Transport abstraction?  A: agents.py (the LLM tools) must never learn how a
-# host is reached; Local/SSH/Agent all answer the same three questions (run a command, read a file,
-# give vitals) in the same shape. WHY three transports?  A: they suit different customers - Local =
-# this server, SSH = no install on their side but we hold a secret and need a route in, Agent =
-# outbound-only polling that survives NAT/firewalls. WHY does AgentTransport block and poll the job
-# queue?  A: it lets a request/response API sit on top of an asynchronous channel; the timeout stops
-# a request hanging when the machine is off. WHY shell=False + argv lists?  A: no shell parsing
-# means no injection via ';' or '&&'. WHY reconnect SSH on every call?  A: the decrypted credential
-# then exists only briefly in memory. WHY ship the same probes file to SSH targets?  A: one
-# definition of every metric across local, agent and SSH.
-# HONEST NOTES: SSH uses paramiko's AutoAddPolicy (trusts an unknown host key on first contact - a
-# known gap noted below); SSH targets need python3 + psutil; AgentTransport waits by polling every
-# 0.4 s.
+# DESIGN NOTE: WHY a Transport abstraction? Agents.py (the LLM tools) must never learn how a host is
+# reached; Local/SSH/Agent all answer the same three questions (run a command, read a file, give
+# vitals) in the same shape. WHY three transports? They suit different customers - Local = this
+# server, SSH = no install on their side but we hold a secret and need a route in, Agent = outbound-
+# only polling that survives NAT/firewalls. WHY does AgentTransport block and poll the job queue? It
+# lets a request/response API sit on top of an asynchronous channel; the timeout stops a request
+# hanging when the machine is off. WHY shell=False + argv lists? No shell parsing means no injection
+# via ';' or '&&'. WHY reconnect SSH on every call? The decrypted credential then exists only
+# briefly in memory. WHY ship the same probes file to SSH targets? One definition of every metric
+# across local, agent and SSH.
+# NOTES: SSH uses paramiko's AutoAddPolicy (trusts an unknown host key on first contact - a known
+# gap noted below); SSH targets need python3 + psutil; AgentTransport waits by polling every 0.4 s.
 """How a tool actually reaches the machine it is inspecting.
 
 This is the seam the whole multi-host story hangs on. Today `agents.py` calls `psutil` in

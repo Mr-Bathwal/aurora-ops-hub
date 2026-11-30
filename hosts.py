@@ -1,20 +1,15 @@
 # =====================================================================================
 # FILE: hosts.py  -  THE HOST REGISTRY: local, agent and SSH hosts, enrolment and the heartbeat
 # =====================================================================================
-# KEYWORDS: connection_type (local / agent / ssh = WHO OPENS THE CONNECTION), enrolment token ->
-# agent key
-#           (single use, 60 minutes, only SHA-256 hashes stored), Fernet-encrypted SSH credentials,
-# org scoping,
-#           heartbeat throttling (write amplification story), transactions.
-# CROSS-Q (brief): WHY a 'local' host row?  A: 'no hosts configured' is never a special case in the
-# UI - the box the API runs on is host #1. WHY hash the enrolment token and agent key?  A: plaintext
-# is shown once; a stolen database can't be replayed. WHY burn the enrolment token in the same
-# transaction that issues the agent key?  A: an intercepted token is useless once used. WHY throttle
-# touch_host to about once per 30 s?  A: agents poll every 3 s; writing every poll would serialise
-# the whole SQLite database behind heartbeat updates (the docstring records the measured login
-# slowdown). WHY org_id in every query?  A: tenants must never see each other's hosts.
-# HONEST NOTES: SQLite serialises writes, so very large fleets would need another database;
-# credentials are encrypted at rest (security.py) but decrypted in memory during an SSH connection.
+# DESIGN NOTE: WHY a 'local' host row? 'no hosts configured' is never a special case in the UI - the
+# box the API runs on is host #1. WHY hash the enrolment token and agent key? Plaintext is shown
+# once; a stolen database can't be replayed. WHY burn the enrolment token in the same transaction
+# that issues the agent key? An intercepted token is useless once used. WHY throttle touch_host to
+# about once per 30 s? Agents poll every 3 s; writing every poll would serialise the whole SQLite
+# database behind heartbeat updates (the docstring records the measured login slowdown). WHY org_id
+# in every query? Tenants must never see each other's hosts.
+# NOTES: SQLite serialises writes, so very large fleets would need another database; credentials are
+# encrypted at rest (security.py) but decrypted in memory during an SSH connection.
 """The host registry — every machine the platform can inspect, and how it reaches each one.
 
 Three connection types, and the difference between them is entirely a question of who opens

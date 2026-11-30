@@ -1,48 +1,43 @@
 # =====================================================================================
-# FILE: agents.py  -  THE THREE SPECIALIST ReAct AGENTS AND THEIR 33 TOOLS (CV keywords)
+# FILE: agents.py - THE THREE SPECIALIST ReAct AGENTS AND THEIR 33 TOOLS
 # =====================================================================================
 # WHAT IT IS: the model (Groq, Llama 3.3 70B), the TOOLS (plain Python functions the model may call)
 # and three
 # ReAct agents built from them. Read this file in this order:
-#   1) line ~20  `llm`  the one shared model
-#   2) line ~24  @tool functions  = the System Health tools (psutil readings, a fixed allow-list of
+#   1) line ~79  `llm`  the one shared model
+#   2) line ~87  @tool functions  = the System Health tools (psutil readings, a fixed allow-list of
 # diagnostics)
-#   3) line ~278 the AST SANDBOX  (_validate_ast + _exec_in)  = how model-written code is made safe
-#   4) line ~552 System Health agent   (18 tools)  READ-ONLY
-#   5) line ~609 Log Analyzer agent     (7 tools)  READ-ONLY + a path guard so it can never read
+#   3) line ~574 the AST SANDBOX  (_validate_ast + _exec_in)  = how model-written code is made safe
+#   4) line ~871 System Health agent   (18 tools)  READ-ONLY
+#   5) line ~1169 Log Analyzer agent     (7 tools)  READ-ONLY + a path guard so it can never read
 # .env
-#   6) line ~863 Backup & DR agent      (8 tools)  the ONLY agent that can change anything
-# KEYWORDS: ReAct (reason + act loop), create_react_agent, @tool (docstring = what the model reads),
-# system
-#           prompt, allow-list, shell=False, AST sandbox, defence in depth, least privilege, self-
-# expanding tools,
-#           Groq, Llama 3.3 70B, temperature 0.
+#   6) line ~1515 Backup & DR agent      (8 tools)  the ONLY agent that can change anything
 # NOTE: this module also has Windows-specific pieces (C:\ disk path, a Windows diagnostic menu). The
 # host-aware,
 #       cross-platform path is health_agent.py + probes.py + transport.py.
 # ast: Python's own syntax-tree parser. Used to INSPECT model-written code before running it (the
 # sandbox).
-# CROSS-Q (brief) - AGENTS: WHY LangChain @tool functions + a ReAct agent?  A: the model decides
-# WHICH read-only probe to call and in what order, observes the text result, and repeats until it
-# can write the report (reason + act loop); each tool is plain Python the LLM can't change. WHY
-# temperature 0?  A: repeatable behaviour. WHY return strings (errors included)?  A: the LLM reads
-# tool output as text, so a clear message ('Access denied - run as administrator') lets it explain a
-# gap instead of crashing the run. WHY three agents (health, log, backup) and not one?  A: least
-# privilege and focus - only Backup & DR has tools that change anything; each agent gets a small,
-# relevant tool list and its own prompt. WHY an allow-list of diagnostic commands?  A: the model
-# picks a NAME from a fixed menu; it can never type a command.
-# CROSS-Q (brief) - SANDBOX: WHY an AST allow-list (deny by default) and not a substring blocklist?
-# A: blocklists are routinely bypassed; parsing the code and permitting only listed node types means
-# anything unforeseen is rejected. WHY restricted builtins + proxied os + secret-hiding environ?  A:
-# shrink what permitted syntax can reach. WHY a thread with a timeout?  A: so a runaway loop can't
-# hang the request. WHY one _exec_in for all domains?  A: the security boundary has one
-# implementation to keep correct.
-# HONEST LIMITS (say these yourself): (1) it is NOT a true sandbox - no memory/CPU cap, and Python
-# can't kill a thread, so after the 10 s timeout the daemon thread may keep running; (2) the allow-
-# list limits Python SYNTAX and builtins, not what the permitted libraries can do: from reading the
-# code, calls such as psutil.Process(pid).terminate() use only allowed node types and aren't in the
-# blocklist, and os.walk/listdir can read directory names; (3) it targets a single-user local tool -
-# real multi-tenant execution would need a container/VM (the comment above _BLOCKED says so).
+# DESIGN NOTE (AGENTS): WHY LangChain @tool functions + a ReAct agent? The model decides WHICH read-
+# only probe to call and in what order, observes the text result, and repeats until it can write the
+# report (reason + act loop); each tool is plain Python the LLM can't change. WHY temperature 0?
+# Repeatable behaviour. WHY return strings (errors included)? The LLM reads tool output as text, so
+# a clear message ('Access denied - run as administrator') lets it explain a gap instead of crashing
+# the run. WHY three agents (health, log, backup) and not one? Least privilege and focus - only
+# Backup & DR has tools that change anything; each agent gets a small, relevant tool list and its
+# own prompt. WHY an allow-list of diagnostic commands? The model picks a NAME from a fixed menu; it
+# can never type a command.
+# DESIGN NOTE (SANDBOX): WHY an AST allow-list (deny by default) and not a substring blocklist?
+# Blocklists are routinely bypassed; parsing the code and permitting only listed node types means
+# anything unforeseen is rejected. WHY restricted builtins + proxied os + secret-hiding environ?
+# Shrink what permitted syntax can reach. WHY a thread with a timeout? So a runaway loop can't hang
+# the request. WHY one _exec_in for all domains? The security boundary has one implementation to
+# keep correct.
+# LIMITS: (1) it is NOT a true sandbox - no memory/CPU cap, and Python can't kill a thread, so after
+# the 10 s timeout the daemon thread may keep running; (2) the allow- list limits Python SYNTAX and
+# builtins, not what the permitted libraries can do: from reading the code, calls such as
+# psutil.Process(pid).terminate() use only allowed node types and aren't in the blocklist, and
+# os.walk/listdir can read directory names; (3) it targets a single-user local tool - real multi-
+# tenant execution would need a container/VM (the comment above _BLOCKED says so).
 import ast
 # hashlib: SHA-256 checksums of backup files (integrity manifest).
 import hashlib
@@ -659,8 +654,8 @@ def _exec_in(code: str, sandbox_globals: dict, blocked: list, timeout: int = 10)
     # join(timeout) waits up to the limit and then returns whether or not the thread finished.
     t.join(timeout=timeout)
     # Still alive after the timeout: a runaway loop.
-    # Still running = timed out. HONEST NOTE: Python cannot kill a thread, so a runaway loop may
-    # keep running in the background.
+    # Still running = timed out. NOTE: Python cannot kill a thread, so a runaway loop may keep
+    # running in the background.
     if t.is_alive():
         return "Custom check timed out after 10 seconds."
     # The snippet raised an error: report it as text to the model.

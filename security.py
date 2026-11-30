@@ -1,8 +1,7 @@
 # =====================================================================================
-# FILE: security.py  -  PASSWORDS, OPAQUE TOKENS AND ENCRYPTED CREDENTIALS (the CV security
-# keywords)
+# FILE: security.py - PASSWORDS, OPAQUE TOKENS AND ENCRYPTED CREDENTIALS
 # =====================================================================================
-# KEYWORDS you can explain from this file:
+# SUMMARY OF WHAT THIS FILE DOES:
 #   scrypt at 2x the OWASP floor  (n = 2^16 instead of 2^15, ~64 MB memory, ~100 ms per check)  ->
 # hash_password
 #   SHA-256 OPAQUE TOKENS         session tokens, enrolment tokens and agent keys: random 256-bit
@@ -16,20 +15,19 @@
 #   fail closed                   a corrupt hash returns False, it never crashes or lets someone in
 # RULE: only the HASH of every secret is stored, so a stolen database does not hand over live
 # sessions.
-# CROSS-Q (brief): WHY scrypt (stdlib) and not bcrypt/argon2?  A: memory-hard, no extra dependency,
-# parameters stored with the hash (see the docstring above). WHY opaque tokens and not JWT?  A:
-# instantly revocable with one table row; nothing to decode or leak. WHY SHA-256 for tokens but
-# scrypt for passwords?  A: tokens are 256-bit random (nothing to guess), passwords are human-chosen
-# (need a slow KDF). WHY hmac.compare_digest?  A: constant-time comparison so response time can't
-# leak how many leading bytes matched. WHY Fernet?  A: authenticated symmetric encryption
-# (AES-128-CBC + HMAC-SHA256) - a tampered or wrong-key ciphertext fails to decrypt. WHY a token
-# prefix (itops_sess_, itops_agent_...)?  A: leaked keys are recognisable and greppable by secret
-# scanners.
-# HONEST NOTES: (1) if ITOPS_SECRET_KEY is unset the app uses a DEVELOPMENT key derived from a
-# constant in this source file - anyone with the code could decrypt stored credentials, which is why
-# /api/health reports is_production_key(); (2) there is no key rotation: a new key makes existing
-# credentials undecryptable until re-entered; (3) maxmem is raised because Python's default scrypt
-# memory limit would reject n=2**16.
+# DESIGN NOTE: WHY scrypt (stdlib) and not bcrypt/argon2? Memory-hard, no extra dependency,
+# parameters stored with the hash (see the docstring above). WHY opaque tokens and not JWT?
+# Instantly revocable with one table row; nothing to decode or leak. WHY SHA-256 for tokens but
+# scrypt for passwords? Tokens are 256-bit random (nothing to guess), passwords are human-chosen
+# (need a slow KDF). WHY hmac.compare_digest? Constant-time comparison so response time can't leak
+# how many leading bytes matched. WHY Fernet? Authenticated symmetric encryption (AES-128-CBC +
+# HMAC-SHA256) - a tampered or wrong-key ciphertext fails to decrypt. WHY a token prefix
+# (itops_sess_, itops_agent_...)? Leaked keys are recognisable and greppable by secret scanners.
+# NOTES: (1) if ITOPS_SECRET_KEY is unset the app uses a DEVELOPMENT key derived from a constant in
+# this source file - anyone with the code could decrypt stored credentials, which is why /api/health
+# reports is_production_key(); (2) there is no key rotation: a new key makes existing credentials
+# undecryptable until re-entered; (3) maxmem is raised because Python's default scrypt memory limit
+# would reject n=2**16.
 """Password hashing, opaque tokens, and encryption of stored credentials.
 
 Three deliberate choices worth stating, because each has an obvious alternative that is worse

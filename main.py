@@ -2,16 +2,13 @@
 # FILE: main.py  -  THE ORIGINAL COMMAND-LINE MENU (the first version, before the web console)
 # =====================================================================================
 # WHAT IT IS: a simple terminal menu that calls the same Python functions the API later wrapped.
-# KEYWORDS: CLI, entry point, specialist agents, orchestrator ('Smart Mode'), auto_ops ('Auto
-# Diagnose & Fix').
 # HOW IT CONNECTS: api.py exposes the same five capabilities over HTTP for the Next.js console.
 # Hide cosmetic deprecation warnings so the menu stays clean.
-# CROSS-Q (brief): WHY a terminal menu?  A: this is the original CLI version of the platform, kept
-# so every agent can be run without the web server or the console UI; api.py exposes the same
-# functions over HTTP. HONEST NOTES: the invalid-choice message says 1-4 although the menu has 5
-# options; there is no quit option (stop with Ctrl+C); input is not validated beyond the five
-# choices; the LLM provider key (Groq) must be set in the environment (see agents.py) or the agent
-# calls fail.
+# DESIGN NOTE: WHY a terminal menu? This is the original CLI version of the platform, kept so every
+# agent can be run without the web server or the console UI; api.py exposes the same functions over
+# HTTP. NOTES: the invalid-choice message says 1-4 although the menu has 5 options; there is no quit
+# option (stop with Ctrl+C); input is not validated beyond the five choices; the LLM provider key
+# (Groq) must be set in the environment (see agents.py) or the agent calls fail.
 import warnings
 warnings.filterwarnings("ignore")   # hides the cosmetic deprecation warnings for a clean menu
 

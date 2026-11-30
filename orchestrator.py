@@ -3,25 +3,23 @@
 # =====================================================================================
 # WHAT IT IS: a small LangGraph STATE MACHINE with one ROUTER node and four exits.
 #   request -> router (LLM picks ONE word) -> health | log | backup | unknown -> END
-# KEYWORDS: LLM ROUTER, StateGraph, CONDITIONAL EDGE, specialist agents, 'unknown' fallback,
-# temperature 0.
 # WHY AN LLM ROUTER AND NOT KEYWORD RULES: operators type 'why is my server slow?', not 'check CPU'.
 # A prompt
 #           handles that with no training data. COST: one extra model call and it can mis-route, so
 # the answer is
 #           forced to ONE WORD and anything unrecognised becomes 'unknown' instead of a guess.
 # Hide cosmetic deprecation warnings so server logs stay clean.
-# CROSS-Q (brief): WHY LangGraph and not a plain if/elif?  A: an explicit state machine - named
-# nodes, a shared typed state and a conditional edge - is easy to inspect, extend (add a node) and
-# is the same pattern auto_ops.py uses. WHY an LLM router and not keyword matching?  A: operators
-# type free-form language ('is my box ok?'). WHY a one-word closed menu?  A: a constrained reply is
-# parseable and hard to derail. WHY temperature 0 (set in agents.py)?  A: the same request should
-# route the same way. WHY substring match on the reply?  A: models add punctuation ('health.'). WHY
-# an `unknown` node without an LLM?  A: a safe, free answer for requests we can't route. WHY no
-# loop?  A: this graph is a one-step fan-out; the multi-step chain lives in auto_ops.py.
-# HONEST NOTES: only the router is LLM-decided; the three agents run with their own tools. Options
-# are checked in the order health, log, backup, so a reply that mentions several resolves to the
-# first; the router sees the request text but no host context.
+# DESIGN NOTE: WHY LangGraph and not a plain if/elif? An explicit state machine - named nodes, a
+# shared typed state and a conditional edge - is easy to inspect, extend (add a node) and is the
+# same pattern auto_ops.py uses. WHY an LLM router and not keyword matching? Operators type free-
+# form language ('is my box ok?'). WHY a one-word closed menu? A constrained reply is parseable and
+# hard to derail. WHY temperature 0 (set in agents.py)? The same request should route the same way.
+# WHY substring match on the reply? Models add punctuation ('health.'). WHY an `unknown` node
+# without an LLM? A safe, free answer for requests we can't route. WHY no loop? This graph is a one-
+# step fan-out; the multi-step chain lives in auto_ops.py.
+# NOTES: only the router is LLM-decided; the three agents run with their own tools. Options are
+# checked in the order health, log, backup, so a reply that mentions several resolves to the first;
+# the router sees the request text but no host context.
 import warnings
 warnings.filterwarnings("ignore")
 

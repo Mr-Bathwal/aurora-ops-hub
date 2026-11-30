@@ -1,5 +1,5 @@
 # =====================================================================================
-# FILE: auto_ops.py  -  THE "DIAGNOSE -> DECIDE -> ACT -> VERIFY" CHAIN (CV keyword)
+# FILE: auto_ops.py - THE "DIAGNOSE -> DECIDE -> ACT -> VERIFY" CHAIN
 # =====================================================================================
 # WHAT IT IS: a LangGraph STATE MACHINE. A request goes in, and four steps run in a fixed order:
 #   1. DIAGNOSE  - the Log Analyzer ReAct agent inspects the logs, then one yes/no LLM call decides
@@ -8,26 +8,22 @@
 # runs
 #   4. VERIFY    - a supervisor LLM call with NO TOOLS reviews everything and writes the final
 # report
-# KEYWORDS: LangGraph, StateGraph, shared STATE (TypedDict), node, edge, CONDITIONAL EDGE, ReAct
-# agent,
-#           self-verifying chain, supervisor, human-readable final report.
 # WHY A GRAPH AND NOT ONE BIG PROMPT: the ROUTE is fixed and testable. The model chooses INSIDE each
 # step,
 #           never the shape of the whole run. The run always ends in VERIFY.
-# HONEST LIMIT: verify REVIEWS what the agents reported. It does not re-measure the machine.
+# LIMIT: verify REVIEWS what the agents reported. It does not re-measure the machine.
 # Silence cosmetic deprecation warnings from the libraries so the console output stays readable.
-# CROSS-Q (brief): WHY a graph for this and not one big agent?  A: separation of duties - the Log
-# Analyzer can only READ, the Backup agent is the ONLY one whose tools change anything and it runs
-# only when the gate says so, and the supervisor can only REVIEW text. WHY a yes/no LLM gate
-# (conditional edge) instead of always remediating?  A: least privilege - don't touch backups unless
-# the diagnosis or the request points there. WHY does verify have no tools?  A: an independent
-# reviewer can't be tricked into acting; it summarises what happened. WHY pass `request` into the
-# nodes?  A: so what the operator typed actually steers the run (see the long comment above
-# diagnose_node).
-# HONEST NOTES: the gate is `'yes' in reply` (substring), so an odd reply such as 'eyes' would count
-# as yes; verify reads the agents' text and does not re-probe the system, so 'verified' means
-# reviewed, not re-measured; the whole chain makes 3-4 LLM calls, so it is slower and costs more
-# than the single-agent routes.
+# DESIGN NOTE: WHY a graph for this and not one big agent? Separation of duties - the Log Analyzer
+# can only READ, the Backup agent is the ONLY one whose tools change anything and it runs only when
+# the gate says so, and the supervisor can only REVIEW text. WHY a yes/no LLM gate (conditional
+# edge) instead of always remediating? Least privilege - don't touch backups unless the diagnosis or
+# the request points there. WHY does verify have no tools? An independent reviewer can't be tricked
+# into acting; it summarises what happened. WHY pass `request` into the nodes? So what the operator
+# typed actually steers the run (see the long comment above diagnose_node).
+# NOTES: the gate is `'yes' in reply` (substring), so an odd reply such as 'eyes' would count as
+# yes; verify reads the agents' text and does not re-probe the system, so 'verified' means reviewed,
+# not re-measured; the whole chain makes 3-4 LLM calls, so it is slower and costs more than the
+# single-agent routes.
 import warnings
 warnings.filterwarnings("ignore")
 
@@ -123,8 +119,8 @@ def remediate_node(state: OpsState) -> dict:
     # cleanup) with the same request for context.
     return {"remediation": run_backup_dr(request=state.get("request", ""))}
 
-# NODE 3 - VERIFY. The supervisor step that makes the chain SELF-VERIFYING (CV keyword): it reviews
-# its own agents' work before reporting.
+# NODE 3 - VERIFY. The supervisor step that makes the chain SELF-VERIFYING: it reviews its own
+# agents' work before reporting.
 # STEP 3 — VERIFY: the supervisor reviews everything and writes the final report
 def verify_node(state: OpsState) -> dict:
     # The supervisor PROMPT (a multi-line f-string). It contains: the supervisor role, an

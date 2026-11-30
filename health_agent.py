@@ -5,10 +5,6 @@
 # WHAT IT IS: the System Health ReAct agent, made HOST-AWARE: the same agent runs against ANY host
 # through ANY
 # transport (local, SSH or agent daemon). This is the file behind POST /api/hosts/{id}/health.
-# KEYWORDS: ReAct agent (create_react_agent), CONTEXTVAR (per-request target host), StructuredTool,
-# snapshot
-#           cache (one round trip), evaluate() = severity decided by CODE not by the LLM, trace,
-# thread safety.
 # KEY IDEAS TO EXPLAIN:
 #   1. TARGET IS AMBIENT: use_host() binds the transport for the current request in a ContextVar.
 # The tools read it.
@@ -19,17 +15,17 @@
 # prompt tells the
 #      model to repeat those verdicts verbatim and never compare numbers itself.
 #   3. ONE SNAPSHOT PER RUN: collected once and cached, instead of one round trip per tool call.
-# CROSS-Q (brief): WHY an ambient host (ContextVar) instead of a host_id tool argument?  A: the LLM
-# would have to pass it correctly on every call, and a forgotten argument would silently inspect the
-# WRONG machine - a wrong answer that looks right. WHY ContextVar and not a module global?  A:
-# requests run in a thread pool; a global would let two concurrent requests overwrite each other's
-# target (a cross-tenant leak). WHY cache one snapshot per run?  A: the agent calls 4-5 tools per
-# report - one remote round trip instead of five. WHY compute the verdict (OK/WARNING/CRITICAL) in
-# Python?  A: a model must not compare numbers to thresholds; code is authoritative and the prompt
-# tells the model to report it verbatim. WHY severity from `status`, not from the report text?  A:
-# the prose legitimately contains the words WARNING/CRITICAL even for a healthy host.
-# HONEST NOTES: the agent is still an LLM (Groq) - tool choice and prose can vary run to run, but
-# the numbers and verdicts come from code; Windows posture checks need an elevated agent.
+# DESIGN NOTE: WHY an ambient host (ContextVar) instead of a host_id tool argument? The LLM would
+# have to pass it correctly on every call, and a forgotten argument would silently inspect the WRONG
+# machine - a wrong answer that looks right. WHY ContextVar and not a module global? Requests run in
+# a thread pool; a global would let two concurrent requests overwrite each other's target (a cross-
+# tenant leak). WHY cache one snapshot per run? The agent calls 4-5 tools per report - one remote
+# round trip instead of five. WHY compute the verdict (OK/WARNING/CRITICAL) in Python? A model must
+# not compare numbers to thresholds; code is authoritative and the prompt tells the model to report
+# it verbatim. WHY severity from `status`, not from the report text? The prose legitimately contains
+# the words WARNING/CRITICAL even for a healthy host.
+# NOTES: the agent is still an LLM (Groq) - tool choice and prose can vary run to run, but the
+# numbers and verdicts come from code; Windows posture checks need an elevated agent.
 """The System Health agent, made host-aware.
 
 `agents.py` builds its tools around direct `psutil` calls, which quietly hard-codes the

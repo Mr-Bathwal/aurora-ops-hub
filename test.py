@@ -1,7 +1,7 @@
 # FILE: test.py - a 9-line SMOKE TEST for the LLM connection (not a unit-test suite): can we reach
 # Groq with the key from the environment and get a reply?
-# CROSS-Q (brief): WHY a separate script?  A: when an agent run fails it is useful to know whether
-# the problem is the model/key or our code. WHY temperature 0?  A: deterministic output. HONEST
+# DESIGN NOTE: WHY a separate script? When an agent run fails it is useful to know whether the
+# problem is the model/key or our code. WHY temperature 0? Deterministic output.
 # NOTE: it calls the real Groq API (needs GROQ_API_KEY in .env / the environment), so it is not run
 # automatically and the project has no automated unit tests of its own; the end-to-end check is a
 # manual script.

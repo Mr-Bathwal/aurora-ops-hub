@@ -2,16 +2,12 @@
 # FILE: backend/probes.py  -  THE "SENSORS": FUNCTIONS THAT ACTUALLY READ A MACHINE (CPU, RAM, disk,
 # network, processes, Windows posture)
 # =====================================================================================
-# KEYWORDS: psutil (cross-platform system stats library), STANDALONE module (stdlib + psutil only),
-# a registry dict PROBES (name -> function), run_probe() = safe dispatcher,
-#           snapshot() = one round trip of cheap probes, posture() = slow PowerShell checks,
-# evaluate() = thresholds computed IN CODE (not by the LLM).
 # WHO CALLS THIS: (1) agents.py tools when the target is THIS machine, (2) itops_agent.py on a
 # customer server (it imports this same file), (3) transport.py over SSH (copies this file and runs
 # it).
-# CROSS-Q (WHY ONE STANDALONE FILE?): so there is exactly ONE definition of 'memory used' for local,
-# SSH and agent targets - two copies would drift. It must not import db/agents or it could not be
-# shipped to a customer.
+# DESIGN NOTE (WHY ONE STANDALONE FILE?): so there is exactly ONE definition of 'memory used' for
+# local, SSH and agent targets - two copies would drift. It must not import db/agents or it could
+# not be shipped to a customer.
 """Host inspection primitives — the code that actually touches a machine.
 
 Deliberately standalone: stdlib plus psutil, no imports from the rest of this project. That
@@ -241,8 +237,8 @@ def process_count(include_threads: bool = False) -> dict:
     # len(psutil.pids()) is instant - this is the cheap part.
     result = {"processes": len(psutil.pids())}
     # Only walk every process for thread counts when explicitly asked (measured at ~4.8 s on Windows
-    # with ~380 processes). CROSS-Q: WHY opt-in? A monitoring agent must not burn seconds of a busy
-    # machine.
+    # with ~380 processes). DESIGN NOTE: WHY opt-in? A monitoring agent must not burn seconds of a
+    # busy machine.
     if include_threads:
         threads = 0
         for p in psutil.process_iter(["num_threads"]):
@@ -387,7 +383,7 @@ def failed_logins(hours: int = 24) -> dict:
     resource metric will ever show it."""
     if not _IS_WINDOWS:
         return {"available": False, "reason": "Windows-only check"}
-    # int(hours) forces a number into the script (CROSS-Q: prevents injecting text into the
+    # int(hours) forces a number into the script (DESIGN NOTE: prevents injecting text into the
     # PowerShell command).
     ok, out = _powershell(
         f"$t=(Get-Date).AddHours(-{int(hours)}); "
@@ -482,8 +478,8 @@ def posture() -> dict:
     full health check is two dispatches rather than seven, without making the cheap path pay
     for the expensive one."""
     # Kept OUT of snapshot() on purpose: each shells out to PowerShell (seconds), while snapshot
-    # probes are in-process psutil reads. CROSS-Q: WHY separate? the cheap path should not pay for
-    # the expensive one.
+    # probes are in-process psutil reads. DESIGN NOTE: WHY separate? the cheap path should not pay
+    # for the expensive one.
     # Dict comprehension: {probe_name: result} using run_probe so one failing check cannot break the
     # rest.
     return {name: run_probe(name) for name in
@@ -516,8 +512,8 @@ def run_probe(name: str, **kwargs) -> dict:
     # Call it with any keyword arguments (e.g. limit=10)...
     try:
         return fn(**kwargs)
-    # ...and convert ANY exception into an {'error': ...} dict. CROSS-Q: WHY? one broken probe must
-    # not kill a whole health check; errors become data the agent can report.
+    # ...and convert ANY exception into an {'error': ...} dict. DESIGN NOTE: WHY? one broken probe
+    # must not kill a whole health check; errors become data the agent can report.
     except Exception as exc:
         return {"error": f"{type(exc).__name__}: {exc}"}
 
@@ -537,8 +533,8 @@ def snapshot() -> dict:
     This is why remote health checks are viable at all: dispatching 21 individual jobs to an
     agent would mean 21 poll cycles and the better part of a minute. One snapshot is one
     round trip, and the expensive PowerShell probes stay opt-in."""
-    # WHY (cross-Q): 21 separate remote jobs would mean 21 agent poll cycles (~a minute); one
-    # snapshot = one round trip.
+    # WHY: 21 separate remote jobs would mean 21 agent poll cycles (~a minute); one snapshot = one
+    # round trip.
     return {name: run_probe(name) for name in
             ("facts", "cpu", "memory", "swap", "disk", "partitions", "disk_io", "network",
              "connections", "top_processes", "process_count", "uptime", "battery",
@@ -549,9 +545,9 @@ def snapshot() -> dict:
 # ----
 # --- threshold evaluation -----------------------------------------------------------------
 #
-# WHY (cross-Q): an LLM asked to compare numbers can state a wrong comparison fluently (observed:
-# '80.7% is above the 85% threshold'). So code decides OK/WARNING/CRITICAL; the model only explains.
-# Comparing a number to a threshold is arithmetic, and an LLM asked to do arithmetic will
+# WHY: an LLM asked to compare numbers can state a wrong comparison fluently (observed: '80.7% is
+# above the 85% threshold'). So code decides OK/WARNING/CRITICAL; the model only explains. Comparing
+# a number to a threshold is arithmetic, and an LLM asked to do arithmetic will
 # eventually get it wrong in a way that reads perfectly fluently. Observed in testing: a model
 # handed 80.7% and a stated 85% threshold reported "80.7%, which is above the warning threshold
 # of 85%" — confidently, in an otherwise correct report.

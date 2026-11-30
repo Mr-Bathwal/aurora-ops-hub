@@ -1,24 +1,17 @@
 # =====================================================================================
 # FILE: metrics.py  -  HISTORY, TRENDS AND PER-HOST THRESHOLDS ("is this reading NORMAL?")
 # =====================================================================================
-# KEYWORDS: time series in SQLite, baseline, TREND DIRECTION (first third vs last third of the
-# window), min / max /
-#           average / p95 (nearest-rank percentile), anomalies, per-host thresholds (warn / crit),
-# UPSERT
-#           (INSERT ... ON CONFLICT DO UPDATE), retention (90 days), deterministic arithmetic (NO
-# LLM here).
 # IDEA: 'memory is at 74%' is not information. History makes it information. The LLM may EXPLAIN a
 # trend, it never
 #       DETECTS one.
-# CROSS-Q (brief): WHY keep history at all?  A: a single reading can't tell a normal 74% from a leak
-# that climbed from 40%; trends need data. WHY deterministic arithmetic and not the LLM?  A:
-# detecting a trend is maths (the model only EXPLAINS it), so results are repeatable and testable.
-# WHY columns, not a key-value (metric, value) table?  A: every sample writes all metrics at once -
-# one insert, no pivot when reading. WHY per-host thresholds?  A: a database server at 90% memory is
-# healthy, a web server at 90% is in trouble. WHY not just compare first and last sample?  A:
-# ordinary jitter would report a rise whenever the last sample lands high (see the comment on
-# trends).
-# HONEST NOTES: data lives in SQLite (fine for this scale, not a time-series database);
+# DESIGN NOTE: WHY keep history at all? A single reading can't tell a normal 74% from a leak that
+# climbed from 40%; trends need data. WHY deterministic arithmetic and not the LLM? Detecting a
+# trend is maths (the model only EXPLAINS it), so results are repeatable and testable. WHY columns,
+# not a key-value (metric, value) table? Every sample writes all metrics at once - one insert, no
+# pivot when reading. WHY per-host thresholds? A database server at 90% memory is healthy, a web
+# server at 90% is in trouble. WHY not just compare first and last sample? Ordinary jitter would
+# report a rise whenever the last sample lands high (see the comment on trends).
+# NOTES: data lives in SQLite (fine for this scale, not a time-series database);
 # sufficient_data=false is returned until enough samples exist.
 """Metric history, trends, and per-host thresholds.
 
