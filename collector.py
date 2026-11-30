@@ -9,6 +9,16 @@
 # product that does
 # not collect its own telemetry does not deserve the name. It records history so trends can answer
 # 'is this normal?'.
+# CROSS-Q (brief): WHY a daemon thread inside the API and not an external cron job?  A: a monitoring
+# product whose monitoring depends on someone remembering to configure cron will eventually not be
+# monitoring. WHY isolate each host's failure?  A: one unreachable host must never stop the others
+# from being sampled (the error is recorded against that host). WHY a minimum interval and a stop
+# Event?  A: protect against a tiny interval hammering hosts, and allow a clean shutdown. WHY prune
+# once a day?  A: the metrics table would otherwise grow forever. WHY SQLite WAL is OK for
+# concurrent writers here?  A: the collector and the API write through the same short transactions.
+# HONEST NOTES: with several uvicorn workers each process would run its own collector (multiplying
+# writes) - run one worker or set ITOPS_COLLECT=0 on all but one; default interval 5 minutes
+# (ITOPS_COLLECT_INTERVAL, minimum 30 s).
 """Background metric collection.
 
 Until now history only grew when somebody happened to look at a host, which makes a trend as

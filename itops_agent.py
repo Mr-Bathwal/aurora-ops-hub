@@ -12,6 +12,16 @@
 # FLOW:  python itops_agent.py --server URL --token T
 #        1) POST /api/agent/enrol (token -> agent key)   2) loop: GET /api/agent/jobs
 #        3) run the job locally   4) POST /api/agent/jobs/result   5) sleep 3 s and repeat.
+# CROSS-Q (brief): WHY outbound-only polling and not the server connecting in?  A: no inbound port,
+# no firewall rule, works behind NAT - installable without a conversation with the customer's
+# security team. WHY a one-time enrolment token that is swapped for a long-lived agent key?  A: a
+# copied install command found later in shell history is worthless (1-hour life, single use), and
+# only the key hash is stored server-side. WHY an allow-list of commands?  A: a compromised control
+# plane can ask for `ipconfig` but never for `rm -rf /` - the daemon can't be turned into a botnet
+# node. WHY exponential back-off?  A: a down server isn't hammered by every agent at once. WHY the
+# key file with 0600 permissions?  A: only the owner can read it.
+# HONEST NOTES: the agent runs with whatever OS rights it was started with (some probes need an
+# elevated account); it trusts the server URL given on the command line (use https in production).
 """The Aurora Ops host agent — the program a customer installs on a server they want managed.
 
     Enrol once, then run:

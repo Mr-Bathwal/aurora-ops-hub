@@ -7,6 +7,18 @@
 #           (current_principal -> current_user / current_agent), dummy-verify timing defence, 401 vs
 # 403.
 # TWO KINDS OF CALLER: a human with a session cookie, and an enrolled agent with a Bearer agent key.
+# CROSS-Q (brief): WHY everything scoped to an org, not a user?  A: the customer is a team; a
+# user_id column would later have to become org_id everywhere (see the docstring). WHY a Principal
+# class with user OR agent?  A: one auth dependency serves both human sessions and enrolled agents;
+# routes then require user-only (current_user) or agent-only (current_agent). WHY a session cookie
+# AND bearer support?  A: browsers want an HttpOnly cookie (not readable by JavaScript/XSS); scripts
+# and agents need a header. WHY store only the digest of the token?  A: a stolen database can't be
+# replayed as live sessions. WHY the dummy verify for unknown emails?  A: equalises timing so
+# response time can't reveal which emails exist. WHY 401 vs 403?  A: 401 = not authenticated, 403 =
+# authenticated but not allowed (e.g. an agent calling a user route).
+# HONEST NOTES: no login rate-limiting or lockout is implemented here; expired sessions are rejected
+# but this file has no cleanup job deleting old rows; registration is open (every signup creates its
+# own new org and admin).
 """Users, orgs and sessions — registration, login, and the dependency every protected route
 hangs off.
 
@@ -24,6 +36,8 @@ from datetime import datetime, timedelta, timezone
 # FastAPI: Depends (injection), HTTPException (error responses), Request (cookies/headers), status
 # (HTTP code names).
 from fastapi import Depends, HTTPException, Request, status
+# Sessions are validated on every request by looking up the digest in the sessions table (a DB read
+# per request, the price of instant revocation).
 
 # Database helpers: connection, transaction block, UTC timestamp.
 from db import get_conn, tx, utcnow
@@ -42,6 +56,8 @@ class Principal:
     own host — both need to be authenticated, but they can do very different things."""
 
     # Keyword-only arguments (the *) so every field must be named at the call site.
+    # Keyword-only arguments make call sites self-describing, e.g. Principal(org_id=...,
+    # host_id=...).
     def __init__(self, *, user_id=None, org_id=None, email=None, role=None, host_id=None):
         # user_id is set for humans.
         self.user_id = user_id
@@ -86,6 +102,7 @@ def create_account(email: str, password: str, org_name: str) -> dict:
     # One timestamp for both inserts.
     now = utcnow()
     # tx(): a TRANSACTION. Both inserts commit together or neither does.
+    # Both inserts are one transaction: the org never exists without its admin.
     with tx() as c:
         # Insert the org (default name is '<email prefix>'s team').
         c.execute("INSERT INTO orgs (id, name, created_at) VALUES (?,?,?)",
@@ -177,6 +194,8 @@ def resolve_session(token: str) -> Principal | None:
     if row is None or row["revoked"]:
         return None
     # Expired (ISO timestamps compare correctly as text).
+    # ISO-8601 UTC strings of the same format sort chronologically, so a plain string comparison
+    # works.
     if row["expires_at"] <= utcnow():
         return None
     # Valid: build a Principal for a human (user_id, org_id, email, role).
@@ -222,6 +241,7 @@ def current_principal(request: Request) -> Principal:
     Cookie *and* bearer because the two callers differ: the browser wants an HttpOnly cookie it
     cannot leak to XSS, while scripts and the agent want a header they can set explicitly."""
     # Cookie first (browsers), otherwise the Authorization header (scripts and agents).
+    # Order matters: the cookie wins; the bearer header is the fallback for non-browser clients.
     token = request.cookies.get(SESSION_COOKIE) or _bearer(request)
     if token:
         # Agent keys are recognisable by their itops_agent_ prefix.

@@ -15,6 +15,17 @@
 # 'network error'.
 # The specific exception handler below fixes it.
 # Hide cosmetic deprecation warnings.
+# CROSS-Q (brief): WHY FastAPI?  A: typed request/response models, automatic validation and docs,
+# and easy dependency injection for auth. WHY CORS middleware?  A: the console (localhost:3000) and
+# the API (:8000) are different origins, so the browser demands CORS headers; credentials are
+# allowed because the session cookie is used. WHY start the collector in a startup event and not at
+# import?  A: importing this module (tests, scripts) must not spawn a thread that writes to the
+# database. WHY run_with_trace?  A: it returns the agent's report AND the tool-call trace (which
+# tools ran with what result) so the UI can show 'how it decided'. WHY an exception handler that
+# adds CORS headers?  A: an unhandled 500 otherwise has no CORS headers and the browser reports a
+# misleading CORS error (see the bug story).
+# HONEST NOTES: allowed origins are hard-coded to localhost:3000 (change them for a deployed
+# console); the legacy endpoints are open unless ITOPS_REQUIRE_AUTH=1.
 import warnings
 warnings.filterwarnings("ignore")
 

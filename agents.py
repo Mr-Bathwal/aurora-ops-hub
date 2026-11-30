@@ -22,6 +22,27 @@
 #       cross-platform path is health_agent.py + probes.py + transport.py.
 # ast: Python's own syntax-tree parser. Used to INSPECT model-written code before running it (the
 # sandbox).
+# CROSS-Q (brief) - AGENTS: WHY LangChain @tool functions + a ReAct agent?  A: the model decides
+# WHICH read-only probe to call and in what order, observes the text result, and repeats until it
+# can write the report (reason + act loop); each tool is plain Python the LLM can't change. WHY
+# temperature 0?  A: repeatable behaviour. WHY return strings (errors included)?  A: the LLM reads
+# tool output as text, so a clear message ('Access denied - run as administrator') lets it explain a
+# gap instead of crashing the run. WHY three agents (health, log, backup) and not one?  A: least
+# privilege and focus - only Backup & DR has tools that change anything; each agent gets a small,
+# relevant tool list and its own prompt. WHY an allow-list of diagnostic commands?  A: the model
+# picks a NAME from a fixed menu; it can never type a command.
+# CROSS-Q (brief) - SANDBOX: WHY an AST allow-list (deny by default) and not a substring blocklist?
+# A: blocklists are routinely bypassed; parsing the code and permitting only listed node types means
+# anything unforeseen is rejected. WHY restricted builtins + proxied os + secret-hiding environ?  A:
+# shrink what permitted syntax can reach. WHY a thread with a timeout?  A: so a runaway loop can't
+# hang the request. WHY one _exec_in for all domains?  A: the security boundary has one
+# implementation to keep correct.
+# HONEST LIMITS (say these yourself): (1) it is NOT a true sandbox - no memory/CPU cap, and Python
+# can't kill a thread, so after the 10 s timeout the daemon thread may keep running; (2) the allow-
+# list limits Python SYNTAX and builtins, not what the permitted libraries can do: from reading the
+# code, calls such as psutil.Process(pid).terminate() use only allowed node types and aren't in the
+# blocklist, and os.walk/listdir can read directory names; (3) it targets a single-user local tool -
+# real multi-tenant execution would need a container/VM (the comment above _BLOCKED says so).
 import ast
 # hashlib: SHA-256 checksums of backup files (integrity manifest).
 import hashlib
@@ -114,35 +135,51 @@ def get_swap_usage() -> str:
 def get_network_stats() -> str:
     """Returns network traffic stats: bytes sent/received and any errors or dropped packets."""
     net = psutil.net_io_counters()
+    # Convert bytes to megabytes (divide by 1024**2).
     mb_sent = net.bytes_sent / (1024**2)
     mb_recv = net.bytes_recv / (1024**2)
+    # One readable line: totals plus error and dropped-packet counters (non-zero counters hint at
+    # network trouble).
     return (f"Network — Sent: {mb_sent:.1f} MB | Received: {mb_recv:.1f} MB | "
             f"Errors (in/out): {net.errin}/{net.errout} | "
             f"Dropped packets (in/out): {net.dropin}/{net.dropout}")
 
+# @tool wraps the function as a LangChain tool: its name, DOCSTRING (what the LLM reads to decide
+# when to call it) and type hints form the tool's schema.
 @tool
 def get_active_connections() -> str:
     """Returns the count of active network connections grouped by status (ESTABLISHED, LISTEN, etc.)."""
+    # Listing connections can need administrator rights.
     try:
         conns = psutil.net_connections(kind="inet")
+    # No permission -> return a readable message (the LLM passes it on) instead of crashing.
     except psutil.AccessDenied:
         return "Access denied — run as administrator to read connection list."
+    # Counter tallies how many connections are in each state (ESTABLISHED, LISTEN, TIME_WAIT...).
     from collections import Counter
     counts = Counter(c.status for c in conns if c.status)
+    # Build 'STATE: count' text sorted by state name.
     summary = ", ".join(f"{status}: {n}" for status, n in sorted(counts.items()))
     return f"Active network connections: {len(conns)} total | {summary}"
 
 @tool
 def get_top_processes() -> str:
     """Returns the top 5 processes consuming the most CPU and the top 5 consuming the most RAM."""
+    # Collect info dicts for every process.
     procs = []
+    # process_iter(fields) yields each process with those fields pre-fetched (faster than asking one
+    # by one).
     for p in psutil.process_iter(["pid", "name", "cpu_percent", "memory_percent"]):
+        # A process can exit or deny access mid-iteration: skip it.
         try:
             procs.append(p.info)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
+    # Top 5 by CPU %, highest first (None counts as 0).
     top_cpu = sorted(procs, key=lambda x: x["cpu_percent"] or 0, reverse=True)[:5]
+    # Top 5 by memory %.
     top_mem = sorted(procs, key=lambda x: x["memory_percent"] or 0, reverse=True)[:5]
+    # Format each list as 'name (value%)' joined with ' | '.
     cpu_str = " | ".join(f"{p['name']} ({p['cpu_percent']}%)" for p in top_cpu)
     mem_str = " | ".join(f"{p['name']} ({p['memory_percent']:.1f}%)" for p in top_mem)
     return f"Top CPU: [{cpu_str}]\nTop RAM: [{mem_str}]"
@@ -150,11 +187,16 @@ def get_top_processes() -> str:
 @tool
 def get_system_uptime() -> str:
     """Returns how long the computer has been running since its last restart."""
+    # Boot time (epoch seconds) -> datetime.
     boot_time = datetime.fromtimestamp(psutil.boot_time())
+    # Uptime = now - boot time (a timedelta).
     uptime = datetime.now() - boot_time
     days = uptime.days
+    # divmod splits the leftover seconds into whole hours and the remainder; minutes = remainder //
+    # 60.
     hours, remainder = divmod(uptime.seconds, 3600)
     minutes = remainder // 60
+    # Readable result with the last boot time.
     return (f"System uptime: {days}d {hours}h {minutes}m "
             f"(last boot: {boot_time.strftime('%Y-%m-%d %H:%M')})")
 
@@ -162,8 +204,10 @@ def get_system_uptime() -> str:
 def get_disk_io() -> str:
     """Returns disk read/write activity — how much data is being read from and written to the disk."""
     io = psutil.disk_io_counters()
+    # Some systems expose no disk counters (None).
     if io is None:
         return "Disk I/O counters not available on this system."
+    # Total bytes read/written since boot, converted to MB.
     read_mb  = io.read_bytes  / (1024**2)
     write_mb = io.write_bytes / (1024**2)
     return (f"Disk I/O — Total read: {read_mb:.1f} MB | Total written: {write_mb:.1f} MB | "
@@ -172,40 +216,51 @@ def get_disk_io() -> str:
 @tool
 def get_cpu_temperature() -> str:
     """Returns CPU temperature if the hardware sensor is accessible."""
+    # Temperature sensors are platform-specific, so wrap in try/except.
     try:
         temps = psutil.sensors_temperatures()
+        # No sensors found: common on Windows without extra drivers.
         if not temps:
             return "CPU temperature: sensor not available on this system (common on Windows without third-party drivers)."
+        # Flatten chips and their entries into 'chip/label: value C' strings.
         results = []
         for chip, entries in temps.items():
             for entry in entries:
                 if entry.current:
                     results.append(f"{chip}/{entry.label or 'core'}: {entry.current}°C")
         return "CPU temperatures: " + (", ".join(results) if results else "no readings available")
+    # psutil.sensors_temperatures() doesn't exist on every OS.
     except AttributeError:
         return "CPU temperature: psutil.sensors_temperatures() not supported on this OS."
 
 @tool
 def get_running_processes_count() -> str:
     """Returns total number of running processes and threads on the system."""
+    # Number of process ids.
     proc_count = len(psutil.pids())
+    # Sum thread counts over all processes (skipping missing values).
     thread_count = sum(p.num_threads() for p in psutil.process_iter(["num_threads"])
                        if p.info.get("num_threads"))
     return f"Running processes: {proc_count} | Total threads: {thread_count}"
 
 @tool
 def check_service_status(service_name: str) -> str:
+    # Windows services only (the tool description says so).
     """Checks whether a named Windows service is running. Input: the exact service name (e.g. 'wuauserv', 'Spooler')."""
     try:
+        # psutil.win_service_get exists only on Windows -> AttributeError elsewhere.
         svc = psutil.win_service_get(service_name)
         info = svc.as_dict()
         return (f"Service '{service_name}': status={info['status']}, "
                 f"start_type={info['start_type']}, "
                 f"pid={info.get('pid', 'N/A')}")
+    # Not Windows.
     except AttributeError:
         return "Service checks are only supported on Windows."
+    # Unknown service name.
     except psutil.NoSuchProcess:
         return f"Service '{service_name}' not found."
+    # Anything else: return the error text.
     except Exception as e:
         return f"Could not check service '{service_name}': {e}"
 
@@ -213,24 +268,32 @@ def check_service_status(service_name: str) -> str:
 def get_battery_status() -> str:
     """Returns battery percentage, plugged-in status, and time remaining (laptops only)."""
     try:
+        # Battery info (None on desktops).
         batt = psutil.sensors_battery()
+    # Not supported on this OS.
     except AttributeError:
         return "Battery status: not supported on this system."
+    # No battery detected.
     if batt is None:
         return "Battery status: no battery detected (desktop system)."
+    # Plugged in or on battery?
     plugged = "plugged in" if batt.power_plugged else "on battery"
+    # psutil uses special values for 'unlimited' / 'unknown' remaining time.
     if batt.secsleft in (psutil.POWER_TIME_UNLIMITED, psutil.POWER_TIME_UNKNOWN, -1, -2):
         remaining = "unknown"
     else:
+        # Remaining time as hours and minutes.
         remaining = f"{batt.secsleft // 3600}h {(batt.secsleft % 3600) // 60}m remaining"
     return f"Battery: {batt.percent}% ({plugged}, {remaining})"
 
 @tool
 def get_logged_in_users() -> str:
     """Returns the list of users currently logged into the system and their session start times."""
+    # Logged-in sessions from psutil.
     users = psutil.users()
     if not users:
         return "No logged-in users found."
+    # One line per user: name, terminal and session start time.
     lines = [
         f"{u.name} on {u.terminal or 'console'} since "
         f"{datetime.fromtimestamp(u.started).strftime('%Y-%m-%d %H:%M')}"
@@ -241,12 +304,15 @@ def get_logged_in_users() -> str:
 @tool
 def get_network_interfaces() -> str:
     """Returns every network interface (adapter) and its IP addresses, plus which ones are up."""
+    # Addresses and up/down stats per interface.
     addrs = psutil.net_if_addrs()
     stats = psutil.net_if_stats()
     lines = []
     for name, addr_list in addrs.items():
+        # Interface state: True (UP), False (DOWN) or unknown.
         state = stats[name].isup if name in stats else None
         state_str = "UP" if state else "DOWN" if state is False else "unknown"
+        # Keep only IPv4 / IPv6 addresses.
         ips = [a.address for a in addr_list if a.family.name in ("AF_INET", "AF_INET6")]
         lines.append(f"{name} [{state_str}]: {', '.join(ips) if ips else 'no IP'}")
     return "Network interfaces:\n" + "\n".join(lines)
@@ -267,6 +333,7 @@ def get_listening_ports() -> str:
     if not listening:
         return "No listening ports found."
     lines = []
+    # For each listening socket, find the owning process name (if any).
     for c in listening:
         proc_name = "unknown"
         # Not every socket has an owning process id.
@@ -297,6 +364,8 @@ _DIAG_COMMANDS = {
     "netstat":         (["netstat", "-ano"], False),
     "tasklist":        (["tasklist"], False),
     "systeminfo":      (["systeminfo"], False),
+    # More fixed commands: ARP table, routing table, drivers and Wi-Fi status (all read-only; every
+    # entry is a fixed argv list, no shell).
     "arp":             (["arp", "-a"], False),
     "route":           (["route", "print"], False),
     "driverquery":     (["driverquery"], False),
@@ -307,10 +376,12 @@ _DIAG_COMMANDS = {
                           "Get-MpComputerStatus | Select-Object AntivirusEnabled,"
                           "RealTimeProtectionEnabled,AntivirusSignatureLastUpdated | Format-List"], False),
     "firewall_status": (["netsh", "advfirewall", "show", "allprofiles", "state"], False),
+    # recent_errors: a FIXED PowerShell command that reads the last 5 System-log events.
     "recent_errors":   (["powershell", "-NoProfile", "-Command",
                           "Get-WinEvent -LogName System -MaxEvents 5 -ErrorAction SilentlyContinue "
                           "| Select-Object TimeCreated,LevelDisplayName,Message | Format-List"], False),
     # ping and nslookup are the only two that accept an argument, validated by the regex above.
+    # The boolean (second tuple item) says whether the command accepts the validated argument.
     "ping":            (["ping", "-n", "2"], True),
     "nslookup":        (["nslookup"], True),
 }
@@ -354,9 +425,11 @@ def run_diagnostic_command(command: str, argument: str = "") -> str:
 
 @tool
 def get_disk_partitions() -> str:
+    # Partitions: one line per drive with usage in GB.
     """Lists all disk partitions/drives and their usage (useful when there are multiple drives)."""
     parts = psutil.disk_partitions(all=False)
     lines = []
+    # Walk each partition.
     for p in parts:
         try:
             usage = psutil.disk_usage(p.mountpoint)
@@ -364,6 +437,7 @@ def get_disk_partitions() -> str:
                 f"{p.device} ({p.fstype}) at {p.mountpoint}: "
                 f"{usage.percent}% used — {usage.used // (1024**3)} GB / {usage.total // (1024**3)} GB"
             )
+        # Optical/removable drives can raise PermissionError: report instead of crash.
         except PermissionError:
             lines.append(f"{p.device}: permission denied (likely CD/removable drive)")
     return "Disk partitions:\n" + "\n".join(lines)
@@ -388,6 +462,8 @@ def get_disk_partitions() -> str:
 # None of these layers is sufficient alone (see the research this was based on — substring
 # blocklists and RestrictedPython-style checks are routinely bypassed on their own); together
 # they're the right amount of isolation for a single-user local tool. True untrusted/multi-tenant
+# (honest limit) real untrusted or multi-tenant execution would need a container/VM sandbox such as
+# Docker, E2B or gVisor.
 # execution would need a real container/VM sandbox (Docker, E2B, gVisor) instead.
 
 # Access to Python's builtins module, used to build the restricted builtins table.
@@ -398,6 +474,7 @@ import collections as _collections
 # LAYER 4: a cheap SUBSTRING PRE-FILTER. Obvious junk (open(, subprocess, requests...) is rejected
 # before any parsing.
 _BLOCKED = [
+    # Substring patterns rejected before parsing (cheap first filter; NOT the real boundary).
     "open(", "__import__(", "subprocess", "os.system", "os.popen",
     "shutil", "requests", "urllib", "http.client", "socket.connect",
     "socket.bind", "eval(", "compile(", "exec(",
@@ -406,6 +483,7 @@ _BLOCKED = [
 # LAYER 2: the ONLY builtins a snippet may use. Everything else (exec, eval, open, getattr,
 # __import__) is simply not there.
 _ALLOWED_BUILTINS = {
+    # Allowed builtins: basic types and pure helpers only.
     "len", "str", "int", "float", "bool", "list", "dict", "tuple", "set",
     "sorted", "reversed", "round", "min", "max", "sum", "abs",
     "range", "enumerate", "zip", "isinstance", "type", "print",
@@ -433,6 +511,7 @@ class _SafeOS:
     getcwd = staticmethod(os.getcwd)
     listdir = staticmethod(os.listdir)
     getlogin = staticmethod(os.getlogin)
+    # os.walk can list directory names (read-only, but it does reveal the file layout).
     walk = staticmethod(os.walk)
 
     # A property, so `os.environ` is computed on access.
@@ -452,6 +531,8 @@ _safe_os = _SafeOS()
 
 # The GLOBALS a snippet starts with: restricted builtins plus psutil, the safe os, platform,
 # datetime, re and Counter. No imports are allowed, so these are all it gets.
+# Everything a snippet may use by name: restricted builtins, psutil, the safe os proxy, platform,
+# datetime, re and Counter.
 _SAFE_GLOBALS: dict = {
     "__builtins__": _SAFE_BUILTINS,
     "psutil":   psutil,
@@ -476,6 +557,9 @@ _BLOCKED_NAMES = {
 # listed (imports, function/class definitions, with, global, lambda, try-finally tricks...) is
 # rejected.
 _ALLOWED_AST_NODES = (
+    # ALLOWED NODE TYPES: statements (assignment, expression), names/constants/calls/attributes,
+    # containers, operators, simple control flow and comprehensions. NOT allowed: import,
+    # def/class/lambda, with, global/nonlocal/del, await, raise, return.
     ast.Module, ast.Expr, ast.Assign, ast.AugAssign, ast.AnnAssign,
     ast.Load, ast.Store, ast.Name, ast.Constant, ast.Call, ast.Attribute,
     ast.Subscript, ast.Slice,
@@ -496,6 +580,7 @@ def _validate_ast(code: str) -> str | None:
     """Returns an error string if the snippet does anything outside the allowed subset,
     or None if it's clean. This is the actual security boundary, not the substring list."""
     # Parse the model's code into a syntax tree WITHOUT running it.
+    # Parse only; nothing runs at this stage.
     try:
         tree = ast.parse(code, mode="exec")
     # Invalid Python: report the syntax error.
@@ -554,6 +639,8 @@ def _exec_in(code: str, sandbox_globals: dict, blocked: list, timeout: int = 10)
             # exec runs the validated code with a COPY of the safe globals (so globals stay clean).
             # This is the only exec in the project and the code reaching it has passed all earlier
             # layers.
+            # exec(code, copy-of-globals, local): runs the validated code. Safe only because of the
+            # layers above (AST allow-list, restricted builtins, proxied os).
             exec(code, dict(sandbox_globals), local)  # copy so globals stay clean
             # The snippet must leave its answer in a variable called `result`.
             box["result"] = local.get(
@@ -565,11 +652,15 @@ def _exec_in(code: str, sandbox_globals: dict, blocked: list, timeout: int = 10)
             box["error"] = str(exc)
 
     # LAYER 5: run in a DAEMON THREAD so it can be abandoned if it hangs.
+    # daemon=True: the thread won't block interpreter shutdown.
     t = threading.Thread(target=_run, daemon=True)
     t.start()
     # Wait at most `timeout` seconds (10 by default).
+    # join(timeout) waits up to the limit and then returns whether or not the thread finished.
     t.join(timeout=timeout)
     # Still alive after the timeout: a runaway loop.
+    # Still running = timed out. HONEST NOTE: Python cannot kill a thread, so a runaway loop may
+    # keep running in the background.
     if t.is_alive():
         return "Custom check timed out after 10 seconds."
     # The snippet raised an error: report it as text to the model.
@@ -640,7 +731,10 @@ def _make_custom_tool_kit(
         if os.path.exists(custom_file):
             try:
                 with open(custom_file, "r", encoding="utf-8") as fh:
+                    # Read the tools already saved for this domain (JSON file) so a new one is
+                    # ADDED, not overwritten.
                     existing = json.load(fh)
+            # Unreadable/corrupt file -> start from an empty set.
             except Exception:
                 pass
         # Add the new tool (description + code).
@@ -650,6 +744,7 @@ def _make_custom_tool_kit(
             with open(custom_file, "w", encoding="utf-8") as fh:
                 json.dump(existing, fh, indent=2)
         except Exception as exc:
+            # Disk/permission problem while saving -> return the error as text for the LLM.
             return f"Failed to save: {exc}"
         # It auto-loads on the next server restart.
         return f"Custom tool '{name}' saved. It will auto-load on the next server restart."
@@ -664,16 +759,22 @@ def _make_custom_tool_kit(
         if not os.path.exists(custom_file):
             return "No custom tools saved yet."
         try:
+            # Open this domain's JSON file of saved custom tools.
             with open(custom_file, "r", encoding="utf-8") as fh:
                 saved: dict = json.load(fh)
+        # Missing/corrupt file -> a readable error.
         except Exception as exc:
             return f"Could not read custom tools file: {exc}"
+        # Nothing saved yet.
         if not saved:
             return "No custom tools saved yet."
+        # One line per saved tool: name and one-sentence description.
         lines = [f"Saved custom tools ({len(saved)} total):"]
         for n, info in saved.items():
             lines.append(f"  • {n}: {info['description']}")
         return "\n".join(lines)
+    # Set the docstring at runtime: the LLM reads it to decide when to call the tool (each domain
+    # gets its own wording).
     list_custom_tools.__doc__ = "List all permanently saved custom tools in this domain."
 
     # load_startup_tools: at server start, rebuild saved snippets into real tools.
@@ -681,11 +782,15 @@ def _make_custom_tool_kit(
         """At startup: read this domain's JSON file and return LangChain Tool objects."""
         if not os.path.exists(custom_file):
             return []
+        # Startup loader: read saved tools from disk and rebuild them as real tools for the agent.
         try:
             with open(custom_file, "r", encoding="utf-8") as fh:
                 saved: dict = json.load(fh)
         except Exception:
+            # No file / unreadable -> no extra tools.
             return []
+        # Each saved tool becomes a callable that re-runs its stored snippet through the SAME
+        # _exec_in boundary.
         loaded = []
         # Each saved entry becomes a StructuredTool.
         for tool_name, info in saved.items():
@@ -722,11 +827,14 @@ run_custom_check, save_custom_tool, list_custom_tools, _load_custom_tools, _CUST
         "get_cpu_usage", "get_memory_usage", "get_disk_usage", "get_swap_usage",
         "get_network_stats", "get_active_connections", "get_top_processes",
         "get_system_uptime", "get_disk_io", "get_cpu_temperature",
+        # reserved_names: built-in tool names that a saved custom tool may NOT reuse (prevents
+        # shadowing a real tool).
         "get_running_processes_count", "check_service_status", "get_battery_status",
         "get_logged_in_users", "get_network_interfaces", "get_listening_ports",
         "run_diagnostic_command", "get_disk_partitions", "run_custom_check",
         "save_custom_tool", "list_custom_tools",
     },
+    # available_desc is shown to the LLM: the only names a snippet may use.
     available_desc="psutil, os, platform, datetime, re, Counter",
 )
 
@@ -740,6 +848,8 @@ health_tools = [
     get_cpu_usage,
     get_memory_usage,
     get_disk_usage,
+    # The health agent's tool list (every tool the ReAct loop may call), plus any custom tools saved
+    # earlier (loaded at start-up).
     get_swap_usage,
     get_network_stats,
     get_active_connections,
@@ -862,20 +972,25 @@ def read_log_file(filename: str) -> str:
 def list_log_files(directory: str = ".") -> str:
     """Lists log-like files (.log, .txt) in a directory under the project root, with size and
     last-modified time. Use this to discover what log files are actually available."""
+    # Path jail, step 1: reject absolute paths and any '..' segment.
     if os.path.isabs(directory) or ".." in directory.replace("\\", "/").split("/"):
         return "Access denied: directory must be relative, within the project."
+    # Step 2: normalise and join onto the log root.
     dir_path = os.path.normpath(os.path.join(_LOG_ROOT, directory))
+    # Step 3 (defence in depth): the final path must still be inside the root.
     if dir_path != _LOG_ROOT and not dir_path.startswith(_LOG_ROOT + os.sep):
         return "Access denied: path escapes the project directory."
     if not os.path.isdir(dir_path):
         return f"Directory '{directory}' not found."
     entries = []
+    # List only .log/.txt files, sorted by name.
     for name in sorted(os.listdir(dir_path)):
         if not name.lower().endswith((".log", ".txt")):
             continue
         full = os.path.join(dir_path, name)
         if not os.path.isfile(full):
             continue
+        # Size in KB and last-modified time, for each file.
         size_kb = os.path.getsize(full) / 1024
         mtime = datetime.fromtimestamp(os.path.getmtime(full)).strftime("%Y-%m-%d %H:%M")
         entries.append(f"{name} ({size_kb:.1f} KB, modified {mtime})")
@@ -887,11 +1002,16 @@ def list_log_files(directory: str = ".") -> str:
 def tail_log_file(filename: str, lines: int = 100) -> str:
     """Reads the last N lines of a log file (default 100, max 500). Use this instead of
     read_log_file when you need more or fewer lines than the fixed default."""
+    # _safe_log_path validates the filename (inside the log root, not a secret file) and returns
+    # (path, error).
     path, err = _safe_log_path(filename)
     if err:
         return err
+    # Clamp the number of lines to 1..500 so the model can't ask for a whole huge file.
     n = max(1, min(lines, 500))
+    # errors='replace' keeps odd bytes from crashing the read.
     with open(path, "r", encoding="utf-8", errors="replace") as f:
+        # Take the last n lines.
         content = f.readlines()
     return "".join(content[-n:])
 
@@ -901,6 +1021,7 @@ def get_log_file_info(filename: str) -> str:
     path, err = _safe_log_path(filename)
     if err:
         return err
+    # Size, modification time and line count of one log file.
     size_kb = os.path.getsize(path) / 1024
     mtime = datetime.fromtimestamp(os.path.getmtime(path)).strftime("%Y-%m-%d %H:%M:%S")
     with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -914,12 +1035,15 @@ def count_log_levels(filename: str) -> str:
     path, err = _safe_log_path(filename)
     if err:
         return err
+    # Counters for each severity.
     counts = {"CRITICAL": 0, "ERROR": 0, "WARNING": 0, "INFO": 0, "DEBUG": 0}
+    # Case-insensitive regex for whole-word levels; WARN and WARNING are both matched.
     pattern = re.compile(r"\b(CRITICAL|ERROR|WARN(?:ING)?|INFO|DEBUG)\b", re.IGNORECASE)
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
             m = pattern.search(line)
             if m:
+                # Normalise the level; fold WARN into WARNING.
                 level = m.group(1).upper()
                 level = "WARNING" if level.startswith("WARN") else level
                 counts[level] += 1
@@ -934,14 +1058,17 @@ def search_log_pattern(filename: str, pattern: str, max_matches: int = 20) -> st
     if err:
         return err
     try:
+        # Compile the model's regex; a bad pattern returns a clear error instead of crashing.
         regex = re.compile(pattern, re.IGNORECASE)
     except re.error as exc:
         return f"Invalid regex pattern: {exc}"
     matches = []
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         for i, line in enumerate(f, start=1):
+            # Collect 'L<line number>: text' for matching lines.
             if regex.search(line):
                 matches.append(f"L{i}: {line.rstrip()}")
+                # Stop at max_matches (clamped to 1..100).
                 if len(matches) >= max(1, min(max_matches, 100)):
                     break
     if not matches:
@@ -955,10 +1082,12 @@ def get_log_time_range(filename: str) -> str:
     path, err = _safe_log_path(filename)
     if err:
         return err
+    # Two timestamp shapes: ISO/'YYYY-MM-DD HH:MM:SS' and syslog-style 'Mon 12 10:11:12'.
     ts_pattern = re.compile(
         r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}|"
         r"\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}"
     )
+    # Remember the first and the last timestamp seen.
     first, last = None, None
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -977,17 +1106,21 @@ def get_log_time_range(filename: str) -> str:
 # inside the AST-validated snippet, easy to get wrong), it exposes a single trusted helper,
 # read_lines(), that already goes through _safe_log_path before touching disk. The snippet
 # itself never gets an unrestricted file handle.
+# Helper injected INTO the sandbox: lets custom log checks read files without raw open() (same jail
+# and size clamp as the tools).
 def _log_read_lines(filename: str, max_lines: int = 200):
     """Sandbox-only helper bound into custom log checks: reads up to max_lines from a log file,
     enforcing the same root/secret-file restrictions as the read_log_file tool."""
     path, err = _safe_log_path(filename)
     if err:
         return [err]
+    # At most 1000 lines per call.
     n = max(1, min(max_lines, 1000))
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         return f.readlines()[-n:]
 
 
+# Globals for log custom checks: restricted builtins, safe os, re, datetime, Counter and read_lines.
 _LOG_SAFE_GLOBALS: dict = {
     "__builtins__": _SAFE_BUILTINS,
     "os": _safe_os,
@@ -997,6 +1130,7 @@ _LOG_SAFE_GLOBALS: dict = {
     "read_lines": _log_read_lines,
 }
 
+# Build this domain's run / save / list trio with its own JSON file and its own sandbox globals.
 (
     run_custom_log_check, save_custom_log_tool, list_custom_log_tools,
     _load_log_custom_tools, _LOG_CUSTOM_TOOLS_FILE,
@@ -1016,6 +1150,7 @@ _LOG_SAFE_GLOBALS: dict = {
     save_name="save_custom_log_tool",
     list_name="list_custom_log_tools",
 )
+# Reload tools saved in earlier runs.
 _startup_log_custom_tools = _load_log_custom_tools()
 
 # --- BUILD THE LOG ANALYZER AGENT ---
@@ -1025,6 +1160,7 @@ log_tools = [
     read_log_file,
     list_log_files,
     tail_log_file,
+    # (tail of the log agent's tool list)
     get_log_file_info,
     count_log_levels,
     search_log_pattern,
@@ -1064,9 +1200,11 @@ def run_log_analyzer(filename="sample.log", request: str | None = None):
     context, it steers which findings get emphasised without changing what gets inspected.
     """
     # The base task: analyse the log file.
+    # Default task text for the Log Analyzer.
     task = f"Analyze the log file named '{filename}' and give me a summary."
     # If the operator typed something, add it as CONTEXT (not a replacement) so the agent still does
     # the same job.
+    # Optional operator request: appended as context, not substituted (see the docstring).
     if request and request.strip():
         # Appended context: lead with what speaks to the operator's problem; say so plainly if
         # nothing relates.
@@ -1076,6 +1214,8 @@ def run_log_analyzer(filename="sample.log", request: str | None = None):
             "If nothing in the log relates to it, say so plainly rather than inventing a link."
         )
     # Run the agent.
+    # Run the ReAct agent: SystemMessage (rules) + HumanMessage (task); the agent loops tool-call ->
+    # observation until it answers.
     try:
         # The same invoke pattern as the other agents.
         result = log_analyzer_agent.invoke({
@@ -1085,8 +1225,10 @@ def run_log_analyzer(filename="sample.log", request: str | None = None):
             ]
         })
     # Fail soft with a readable message.
+    # Any failure becomes a text message, so the API still gets a response.
     except Exception as exc:
         return f"The agent hit an error mid-run and couldn't finish this request: {exc}"
+    # The last message in the returned list is the agent's final answer.
     return result["messages"][-1].content
 
 # --- THE BACKUP & DR AGENT (the ONLY agent that can change anything) ---
@@ -1101,12 +1243,15 @@ def run_log_analyzer(filename="sample.log", request: str | None = None):
 # the tools that can only observe, and never let free-form generated code be the one taking the
 # destructive action.
 # Folder where backups are written.
+# Where backups live (relative to the working directory) and the name of the checksum manifest
+# inside each backup.
 _BACKUPS_DIR = "backups"
 # Name of the checksum manifest stored inside each backup.
 _MANIFEST_NAME = "_manifest.json"
 
 
 # _hash_file: SHA-256 of a file, read in 64 KB chunks so big files never fill memory.
+# SHA-256 of a file, read in 64 KB chunks (constant memory for big files).
 def _hash_file(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -1116,6 +1261,7 @@ def _hash_file(path: str) -> str:
 
 
 # _backup_dirs: list existing backups, newest first.
+# List backup folders, newest first (by modification time).
 def _backup_dirs() -> list:
     if not os.path.isdir(_BACKUPS_DIR):
         return []
@@ -1139,15 +1285,18 @@ def create_backup(source_folder: str) -> str:
     # Create the backups folder if needed.
     os.makedirs(_BACKUPS_DIR, exist_ok=True)
     # Timestamp with microseconds, so names are always unique.
+    # Microseconds in the name make each backup folder unique.
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")   # microseconds = always unique
     dest = os.path.join(_BACKUPS_DIR, f"backup_{timestamp}")
     try:
         # copytree copies the whole folder.
+        # copytree copies the whole folder tree into the new backup directory.
         shutil.copytree(source_folder, dest)
     except FileExistsError:
         return "A backup with this name already exists. Skipped to avoid overwriting."
     # Build the manifest: one SHA-256 and size per file.
     files = {}
+    # Walk the copy and record a checksum + size for every file: this is the manifest.
     for root, _, filenames in os.walk(dest):
         for fn in filenames:
             full = os.path.join(root, fn)
@@ -1160,6 +1309,7 @@ def create_backup(source_folder: str) -> str:
         "files": files,
     }
     # Write the manifest as JSON next to the data.
+    # Write the manifest JSON into the backup so it can be verified later.
     with open(os.path.join(dest, _MANIFEST_NAME), "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=2)
     return f"Backup created at '{dest}' with {len(files)} file(s), checksummed for later verification."
@@ -1168,14 +1318,17 @@ def create_backup(source_folder: str) -> str:
 @tool
 def check_dr_status() -> str:
     """Checks disaster-recovery status by finding the most recent backup and how old it is."""
+    # DR status uses the newest backup (backups[0]).
     backups = _backup_dirs()
     if not backups:
         # No backups at all: AT RISK.
         return "DR status: AT RISK — no backups exist yet."
     latest = backups[0]
     # Age of the newest backup in hours.
+    # Age of the newest backup in hours.
     age_hours = (datetime.now().timestamp() - os.path.getmtime(os.path.join(_BACKUPS_DIR, latest))) / 3600
     # HEALTHY if under 24 hours old, otherwise AT RISK.
+    # Healthy if the newest backup is under 24 hours old.
     status = "HEALTHY" if age_hours < 24 else "AT RISK (last backup over 24h old)"
     return f"Most recent backup: {latest} ({age_hours:.1f} hours ago). Total backups: {len(backups)}. DR status: {status}."
 
@@ -1188,9 +1341,11 @@ def list_backups() -> str:
     lines = []
     for name in backups:
         path = os.path.join(_BACKUPS_DIR, name)
+        # Sum of all file sizes in the backup folder, in MB.
         size_mb = sum(os.path.getsize(os.path.join(r, f))
                       for r, _, fs in os.walk(path) for f in fs) / (1024 ** 2)
         file_count = sum(len(fs) for _, _, fs in os.walk(path))
+        # Age in hours from the folder's modification time.
         age_hours = (datetime.now().timestamp() - os.path.getmtime(path)) / 3600
         lines.append(f"{name}: {size_mb:.1f} MB, {file_count} files, {age_hours:.1f}h old")
     return f"{len(backups)} backup(s):\n" + "\n".join(lines)
@@ -1201,6 +1356,7 @@ def get_backup_details(backup_name: str) -> str:
     path = os.path.join(_BACKUPS_DIR, backup_name)
     if not os.path.isdir(path):
         return f"Backup '{backup_name}' not found."
+    # Newer backups carry a manifest (verifiable); older ones don't.
     manifest_path = os.path.join(path, _MANIFEST_NAME)
     if os.path.isfile(manifest_path):
         with open(manifest_path, "r", encoding="utf-8") as fh:
@@ -1215,6 +1371,7 @@ def get_backup_details(backup_name: str) -> str:
 def verify_backup_integrity(backup_name: str) -> str:
     """Recomputes checksums for a backup and compares them against its manifest, catching
     corruption, missing files, or tampering. This is what makes 'we have a backup' meaningful."""
+    # Verify: recompute every file's checksum and compare with the manifest.
     path = os.path.join(_BACKUPS_DIR, backup_name)
     if not os.path.isdir(path):
         return f"Backup '{backup_name}' not found."
@@ -1223,6 +1380,7 @@ def verify_backup_integrity(backup_name: str) -> str:
         return f"Cannot verify '{backup_name}': no manifest (created before integrity tracking)."
     with open(manifest_path, "r", encoding="utf-8") as fh:
         manifest = json.load(fh)
+    # missing = in the manifest but not on disk; corrupted = checksum differs.
     missing, corrupted = [], []
     on_disk = set()
     for root, _, filenames in os.walk(path):
@@ -1237,10 +1395,12 @@ def verify_backup_integrity(backup_name: str) -> str:
             missing.append(rel)
         elif _hash_file(os.path.join(path, rel)) != info["sha256"]:
             corrupted.append(rel)
+    # extra = files on disk that were not in the manifest (reported, not an error).
     extra = on_disk - set(manifest["files"])
     if not missing and not corrupted:
         return f"'{backup_name}': VERIFIED — all {len(manifest['files'])} files intact." + (
             f" ({len(extra)} extra file(s) present, not part of the original backup.)" if extra else "")
+    # Report up to 10 names per category.
     parts = [f"'{backup_name}': CORRUPTED."]
     if missing:
         parts.append(f"Missing ({len(missing)}): {', '.join(missing[:10])}")
@@ -1253,14 +1413,17 @@ def verify_backup_integrity(backup_name: str) -> str:
 def restore_backup(backup_name: str, destination_folder: str) -> str:
     """Restores a backup's files into destination_folder. Refuses to overwrite an existing
     non-empty destination — restore to a fresh or empty folder to avoid clobbering current data."""
+    # Restore: the backup must exist.
     src = os.path.join(_BACKUPS_DIR, backup_name)
     if not os.path.isdir(src):
         return f"Backup '{backup_name}' not found."
     # SAFETY: refuses to restore into a folder that already has files, so it can never overwrite
     # current data.
+    # Safety rule: refuse to restore into a non-empty folder so current data can't be overwritten.
     if os.path.exists(destination_folder) and os.listdir(destination_folder):
         return f"Refusing to restore: '{destination_folder}' already exists and is not empty."
     # Copy the backup back, ignoring the manifest file.
+    # Copy back the files, skipping the manifest file.
     shutil.copytree(
         src, destination_folder, dirs_exist_ok=True,
         ignore=shutil.ignore_patterns(_MANIFEST_NAME),
@@ -1274,7 +1437,9 @@ def cleanup_old_backups(keep_latest: int = 5) -> str:
     """Deletes the oldest backups beyond keep_latest, freeing disk space. Always keeps at least
     1 backup no matter what's requested — this can never wipe out every backup."""
     # SAFETY: always keeps at least ONE backup, whatever number is requested.
+    # Never keep fewer than 1 backup, whatever the model asks for.
     keep = max(1, keep_latest)
+    # Newest first, so everything after `keep` is older.
     backups = _backup_dirs()   # newest first
     # Everything beyond the newest `keep` backups.
     to_delete = backups[keep:]
@@ -1282,20 +1447,26 @@ def cleanup_old_backups(keep_latest: int = 5) -> str:
         return f"Nothing to clean up — {len(backups)} backup(s), keeping {keep}."
     for name in to_delete:
         # shutil.rmtree deletes a backup folder.
+        # Delete old backups (rmtree = recursive delete) - a real, reviewed destructive tool, not
+        # sandbox code.
         shutil.rmtree(os.path.join(_BACKUPS_DIR, name))
     return f"Deleted {len(to_delete)} old backup(s): {', '.join(to_delete)}. Kept the {keep} most recent."
 
 @tool
 def get_available_disk_space() -> str:
     """Returns free disk space, useful for checking there's room before creating a new backup."""
+    # Free space of the drive holding the working directory.
     usage = psutil.disk_usage(os.path.abspath("."))
     free_gb = usage.free / (1024 ** 3)
     return f"Free disk space: {free_gb:.1f} GB ({100 - usage.percent:.1f}% free, drive {usage.percent}% used)."
 
 # ---------- Self-expanding custom check tools for Backup & DR ----------
+# The sandbox for the Backup domain is read-only reporting only (os/datetime/re/Counter):
+# create/restore/delete exist ONLY as the fixed tools above.
 # Strictly read-only reporting: os.walk/os.path only, no shutil, no write-capable helper of any
 # kind. Every action that actually creates/restores/deletes backup data lives in a fixed,
 # reviewed tool above — never in LLM-generated code. See the block comment above the tools.
+# Globals for backup custom checks (no shutil, no write helpers).
 _BACKUP_SAFE_GLOBALS: dict = {
     "__builtins__": _SAFE_BUILTINS,
     "os": _safe_os,
@@ -1327,6 +1498,8 @@ _startup_backup_custom_tools = _load_backup_custom_tools()
 # ---------- The Backup & DR agent ----------
 # 8 built-in tools (some act: create, restore, cleanup) plus read-only custom checks. LEAST
 # PRIVILEGE: nothing that writes, restores or deletes ever goes through the self-expanding sandbox.
+# The Backup & DR agent's tool list: 8 fixed tools + the 3 custom-tool tools + any saved custom
+# tools.
 backup_tools = [
     create_backup,
     check_dr_status,
@@ -1342,10 +1515,14 @@ backup_tools = [
     *_startup_backup_custom_tools,
 ]
 # ReAct agent from the shared model and these tools.
+# create_react_agent(llm, tools): LangGraph's prebuilt ReAct loop (LLM decides tool calls, tool
+# results come back as messages, repeat until a final answer).
 backup_dr_agent = create_react_agent(llm, backup_tools)
 
 # System prompt: the custom check is READ-ONLY reporting only; actions must use the dedicated tools;
 # a general check = create a backup, verify integrity, then check DR status.
+# System prompt: priority order (fixed tools first, then read-only custom checks) and the rule never
+# to use custom code for create/restore/delete.
 BACKUP_SYSTEM_PROMPT = (
     "You are a Backup & Disaster Recovery agent. Never refuse a request for lack of a tool — "
     "pick in order: "
@@ -1367,6 +1544,7 @@ def run_backup_dr(source_folder="data", request: str | None = None):
     caller has them — same reasoning as run_log_analyzer: it colours the report, it does not
     replace the job."""
     # The base task: back up the folder, then check DR status.
+    # Default task: back up 'data' and report DR status; optional operator request added as context.
     task = f"Back up the folder '{source_folder}', then check our disaster recovery status."
     # Add the operator's words as context if given.
     if request and request.strip():

@@ -11,6 +11,17 @@
 # the answer is
 #           forced to ONE WORD and anything unrecognised becomes 'unknown' instead of a guess.
 # Hide cosmetic deprecation warnings so server logs stay clean.
+# CROSS-Q (brief): WHY LangGraph and not a plain if/elif?  A: an explicit state machine - named
+# nodes, a shared typed state and a conditional edge - is easy to inspect, extend (add a node) and
+# is the same pattern auto_ops.py uses. WHY an LLM router and not keyword matching?  A: operators
+# type free-form language ('is my box ok?'). WHY a one-word closed menu?  A: a constrained reply is
+# parseable and hard to derail. WHY temperature 0 (set in agents.py)?  A: the same request should
+# route the same way. WHY substring match on the reply?  A: models add punctuation ('health.'). WHY
+# an `unknown` node without an LLM?  A: a safe, free answer for requests we can't route. WHY no
+# loop?  A: this graph is a one-step fan-out; the multi-step chain lives in auto_ops.py.
+# HONEST NOTES: only the router is LLM-decided; the three agents run with their own tools. Options
+# are checked in the order health, log, backup, so a reply that mentions several resolves to the
+# first; the router sees the request text but no host context.
 import warnings
 warnings.filterwarnings("ignore")
 
@@ -56,9 +67,11 @@ User request: "{state['request']}"
 """
     # Call the model (temperature 0 in agents.py, so the same question gives the same route). Strip
     # and lower-case the reply.
+    # Single LLM call (no tools): the only non-deterministic decision in this graph.
     decision = llm.invoke([HumanMessage(content=prompt)]).content.strip().lower()
     # Look for each allowed word INSIDE the reply: tolerates 'health.' or 'It is health' without an
     # exact match.
+    # Order of the loop = priority when a reply mentions more than one word.
     for option in ("health", "log", "backup"):
         # First match wins.
         if option in decision:
@@ -94,6 +107,7 @@ def choose_agent(state: HubState) -> str:
 # 5. BUILD THE FLOWCHART.
 # 5. Build the flowchart
 # StateGraph(HubState): a graph whose state is the HubState dictionary.
+# The builder is mutable: add nodes/edges, then compile() freezes it into a runnable graph.
 builder = StateGraph(HubState)
 # Register the router and the four exits as named nodes.
 builder.add_node("router", router_node)
@@ -106,6 +120,8 @@ builder.add_node("unknown", unknown_node)
 builder.add_edge(START, "router")
 # add_conditional_edges: after 'router', call choose_agent(state) and look up its result in this
 # mapping.
+# The dict maps each possible return value of choose_agent to a node name; any value not in it would
+# raise an error.
 builder.add_conditional_edges("router", choose_agent, {
     # 'health' -> health node.
     "health": "health",
@@ -121,12 +137,15 @@ builder.add_edge("backup", END)
 builder.add_edge("unknown", END)
 
 # .compile() produces the runnable graph that api.py imports as `orchestrator_graph`.
+# compile() is called once at import time; invoke() can then be called many times (it is stateless
+# between calls).
 orchestrator = builder.compile()
 
 # 6. PUBLIC FUNCTION used by the CLI menu and by api.py (/api/orchestrate).
 # 6. A simple function the platform can call
 def run_orchestrator(request: str) -> str:
     # .invoke runs the graph and returns the final state.
+    # Only {'request': ...} is provided; `agent` and `result` are filled in by the nodes.
     final_state = orchestrator.invoke({"request": request})
     # Return only the specialist's text.
     return final_state["result"]

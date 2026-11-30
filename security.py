@@ -16,6 +16,20 @@
 #   fail closed                   a corrupt hash returns False, it never crashes or lets someone in
 # RULE: only the HASH of every secret is stored, so a stolen database does not hand over live
 # sessions.
+# CROSS-Q (brief): WHY scrypt (stdlib) and not bcrypt/argon2?  A: memory-hard, no extra dependency,
+# parameters stored with the hash (see the docstring above). WHY opaque tokens and not JWT?  A:
+# instantly revocable with one table row; nothing to decode or leak. WHY SHA-256 for tokens but
+# scrypt for passwords?  A: tokens are 256-bit random (nothing to guess), passwords are human-chosen
+# (need a slow KDF). WHY hmac.compare_digest?  A: constant-time comparison so response time can't
+# leak how many leading bytes matched. WHY Fernet?  A: authenticated symmetric encryption
+# (AES-128-CBC + HMAC-SHA256) - a tampered or wrong-key ciphertext fails to decrypt. WHY a token
+# prefix (itops_sess_, itops_agent_...)?  A: leaked keys are recognisable and greppable by secret
+# scanners.
+# HONEST NOTES: (1) if ITOPS_SECRET_KEY is unset the app uses a DEVELOPMENT key derived from a
+# constant in this source file - anyone with the code could decrypt stored credentials, which is why
+# /api/health reports is_production_key(); (2) there is no key rotation: a new key makes existing
+# credentials undecryptable until re-entered; (3) maxmem is raised because Python's default scrypt
+# memory limit would reject n=2**16.
 """Password hashing, opaque tokens, and encryption of stored credentials.
 
 Three deliberate choices worth stating, because each has an obvious alternative that is worse
@@ -76,6 +90,7 @@ def hash_password(password: str) -> str:
     """Returns 'scrypt$n$r$p$salt_b64$hash_b64'. Parameters travel with the hash so they can
     be raised later without invalidating every existing password."""
     # Basic rule: at least 8 characters.
+    # Minimum length is the only password rule (no complexity or breach checks).
     if not password or len(password) < 8:
         raise ValueError("Password must be at least 8 characters.")
     # A fresh random salt for EVERY password.
@@ -88,6 +103,8 @@ def hash_password(password: str) -> str:
         # Cost parameters and output length.
         n=_SCRYPT_N, r=_SCRYPT_R, p=_SCRYPT_P, dklen=_SCRYPT_DKLEN,
         # maxmem raises Python's memory limit so the 64 MB scrypt run is allowed.
+        # scrypt needs about 128 * n * r bytes of memory; maxmem must be at least that or hashlib
+        # raises.
         maxmem=_SCRYPT_N * _SCRYPT_R * 256,
     )
     # Store everything needed to verify later: 'scrypt$n$r$p$salt$hash'.
@@ -126,6 +143,7 @@ def verify_password(password: str, stored: str) -> bool:
         )
         # hmac.compare_digest: CONSTANT-TIME compare, so response time never reveals how many
         # leading bytes were correct.
+        # Constant-time comparison of the recomputed hash and the stored one.
         return hmac.compare_digest(dk, expected)
     # Any problem at all means 'not verified'.
     except Exception:
@@ -152,6 +170,7 @@ def token_digest(token: str) -> str:
     # Plain SHA-256 is right here: the tokens are 256-bit random values, so there is nothing to
     # dictionary-attack and no need for a slow function (a slow KDF is only for human-chosen
     # passwords).
+    # Hex digest of SHA-256: what the sessions / host_enrolment tables store.
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 

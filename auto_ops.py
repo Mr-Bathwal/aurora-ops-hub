@@ -16,6 +16,18 @@
 #           never the shape of the whole run. The run always ends in VERIFY.
 # HONEST LIMIT: verify REVIEWS what the agents reported. It does not re-measure the machine.
 # Silence cosmetic deprecation warnings from the libraries so the console output stays readable.
+# CROSS-Q (brief): WHY a graph for this and not one big agent?  A: separation of duties - the Log
+# Analyzer can only READ, the Backup agent is the ONLY one whose tools change anything and it runs
+# only when the gate says so, and the supervisor can only REVIEW text. WHY a yes/no LLM gate
+# (conditional edge) instead of always remediating?  A: least privilege - don't touch backups unless
+# the diagnosis or the request points there. WHY does verify have no tools?  A: an independent
+# reviewer can't be tricked into acting; it summarises what happened. WHY pass `request` into the
+# nodes?  A: so what the operator typed actually steers the run (see the long comment above
+# diagnose_node).
+# HONEST NOTES: the gate is `'yes' in reply` (substring), so an odd reply such as 'eyes' would count
+# as yes; verify reads the agents' text and does not re-probe the system, so 'verified' means
+# reviewed, not re-measured; the whole chain makes 3-4 LLM calls, so it is slower and costs more
+# than the single-agent routes.
 import warnings
 warnings.filterwarnings("ignore")
 
@@ -60,6 +72,8 @@ class OpsState(TypedDict):
 # that could have answered the question.
 # NODE 1 - DIAGNOSE. A node is just a function: it takes the current state and returns the fields it
 # wants to UPDATE.
+# A node = plain function: state in, dict of UPDATED fields out (LangGraph merges it into the
+# state).
 def diagnose_node(state: OpsState) -> dict:
     # Read the operator's request from the shared state (default to empty text if none was given).
     request = state.get("request", "")
@@ -68,6 +82,7 @@ def diagnose_node(state: OpsState) -> dict:
     diagnosis = run_log_analyzer(request=request)
     # Second LLM call (this one has no tools): a tiny ROUTER question that returns only 'yes' or
     # 'no'.
+    # Second LLM call, no tools: a yes/no classifier that sets the boolean `needs_backup`.
     check = llm.invoke([HumanMessage(content=(
         # The prompt asks: 'should the Backup & DR agent run?'. Keeping the answer to ONE WORD makes
         # it easy to parse and hard to misread.
@@ -88,6 +103,7 @@ def diagnose_node(state: OpsState) -> dict:
     ))]).content.strip().lower()
     # Return the state UPDATE: the diagnosis text, and a boolean needs_backup (substring match so
     # 'yes.' still counts as yes).
+    # Because the check text is lower-cased, 'Yes.' / 'YES' / 'yes, ...' all match.
     return {"diagnosis": diagnosis, "needs_backup": "yes" in check}
 
 # DECISION function used by the CONDITIONAL EDGE below. It does NOT run an LLM, it only reads the
@@ -97,6 +113,7 @@ def diagnose_node(state: OpsState) -> dict:
 # mapping given to add_conditional_edges.
 def route_after_diagnosis(state: OpsState) -> str:
     # needs_backup True -> go to 'remediate' (ACT). False -> skip straight to 'verify'.
+    # Routing function: pure Python on the state, no LLM.
     return "remediate" if state["needs_backup"] else "verify"
 
 # NODE 2 - ACT / REMEDIATE. Only reached when the decision above said yes.
@@ -126,11 +143,13 @@ Remediation taken (from Backup agent): {state.get('remediation', 'None needed - 
 """
     # Plain llm.invoke with NO tools, so verify can only REVIEW text. It cannot re-run a probe (that
     # is the honest limitation).
+    # The final report is plain text from the model (no structured output), returned to the console.
     return {"final_report": llm.invoke([HumanMessage(content=prompt)]).content}
 
 # BUILD THE GRAPH. First tell LangGraph what the shared state looks like.
 # Build the collaborative graph
 # StateGraph(OpsState): the builder object for a state machine whose state is OpsState.
+# The graph shape: START -> diagnose -> (remediate ->) verify -> END.
 builder = StateGraph(OpsState)
 # add_node(name, function): register each step under a string name.
 builder.add_node("diagnose", diagnose_node)
@@ -154,6 +173,7 @@ builder.add_edge("verify", END)
 
 # .compile() turns the builder into a runnable graph object. This is the thing the API calls with
 # .invoke(...).
+# Compiled once at import time; the API calls run_auto_ops(request) which invokes it.
 auto_ops = builder.compile()
 
 # Public entry point used by api.py (/api/auto-remediate). The default request makes a bare POST

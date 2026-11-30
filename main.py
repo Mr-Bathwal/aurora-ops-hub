@@ -6,6 +6,12 @@
 # Diagnose & Fix').
 # HOW IT CONNECTS: api.py exposes the same five capabilities over HTTP for the Next.js console.
 # Hide cosmetic deprecation warnings so the menu stays clean.
+# CROSS-Q (brief): WHY a terminal menu?  A: this is the original CLI version of the platform, kept
+# so every agent can be run without the web server or the console UI; api.py exposes the same
+# functions over HTTP. HONEST NOTES: the invalid-choice message says 1-4 although the menu has 5
+# options; there is no quit option (stop with Ctrl+C); input is not validated beyond the five
+# choices; the LLM provider key (Groq) must be set in the environment (see agents.py) or the agent
+# calls fail.
 import warnings
 warnings.filterwarnings("ignore")   # hides the cosmetic deprecation warnings for a clean menu
 
@@ -31,6 +37,7 @@ def show_menu():
     print("  5. Auto Diagnose & Fix - find and remediate problems automatically")
 
 # Main loop: show the menu, read a choice, run it, repeat until the process is stopped.
+# Endless loop by design: the menu re-appears after each run.
 def main():
     while True:
         show_menu()
@@ -61,6 +68,7 @@ def main():
             print(run_auto_ops())
         # Any other input just reprints the menu after a hint.
         else:
+            # (wording nit) the text says 1-4 but option 5 exists.
             print("Invalid choice — please enter 1, 2, 3, or 4.")
 
 # Run only when started as a script (python main.py), not when imported by another module.

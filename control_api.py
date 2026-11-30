@@ -15,6 +15,18 @@
 #           404 for another org's host, 502 when a host cannot be reached.
 # TWO KINDS OF CALLER: a USER (browser cookie) and an AGENT (Bearer key). The dependencies keep them
 # apart.
+# CROSS-Q (brief): WHY a separate control-plane router?  A: the original demo endpoints (api.py)
+# stay untouched while everything NEW (accounts, hosts, enrolment, runs, metrics) is authenticated
+# from day one; ITOPS_REQUIRE_AUTH=1 later closes the legacy routes too. WHY org scoping on every
+# query (get_host(org_id, host_id))?  A: a host id from another tenant must look like 'not found'
+# (404), so there is no cross-tenant leak. WHY 502 for transport errors?  A: Bad Gateway = our API
+# is fine but the upstream host (SSH/agent) failed. WHY jobs claimed with a conditional UPDATE?  A:
+# atomic - two agents racing can't both win the same job. WHY lazy imports (health_agent, metrics,
+# collector)?  A: they import api.py at start-up; importing them inside the function breaks the
+# circular import.
+# HONEST NOTES: the legacy routes are OPEN by default (secure mode is opt-in); the lists here have
+# simple caps (e.g. runs limited to 1-500) but no pagination cursor; /api/health reports whether
+# auth and the production encryption key are actually enabled so a weak deployment is visible.
 """Control-plane routes: accounts, hosts, agent enrolment, and the run history.
 
 Mounted as a router on the existing app rather than replacing it. The legacy single-machine
@@ -278,8 +290,11 @@ def add_agent_host(body: AgentHostBody, principal: Principal = Depends(current_u
 @router.post("/hosts/{host_id}/reissue")
 def reissue(host_id: str, principal: Principal = Depends(current_user)):
     try:
+        # Issue a fresh one-time enrolment token for this host (the plaintext is returned once; only
+        # its hash is stored).
         return hosts_repo.reissue_enrolment(principal.org_id, host_id)
     except ValueError as exc:
+        # Validation problems from the repository layer -> HTTP 400.
         raise HTTPException(status_code=400, detail=str(exc))
 
 
@@ -291,6 +306,8 @@ def add_ssh_host(body: SSHHostBody, principal: Principal = Depends(current_user)
         host = hosts_repo.create_ssh_host(
             principal.org_id, body.name, principal.user_id,
             address=body.address, port=body.port, username=body.username,
+            # The secret (password or private key) is encrypted with Fernet inside hosts_repo before
+            # it is stored.
             auth_method=body.auth_method, secret=body.secret,
         )
     # Validation errors (missing fields, bad auth_method) become HTTP 400.
@@ -325,6 +342,8 @@ def test_host(host_id: str, principal: Principal = Depends(current_user)):
             "UPDATE hosts SET status='online', last_error=NULL, last_seen_at=?, "
             "os_family=COALESCE(?,os_family), os_version=COALESCE(?,os_version), "
             "hostname=COALESCE(?,hostname) WHERE id=?",
+            # Parameter tuple in placeholder order; COALESCE(?, column) keeps the old value when a
+            # fact is missing (None).
             (utcnow(), facts.get("os_family"), facts.get("os_version"),
              facts.get("hostname"), host_id),
         )
@@ -342,6 +361,7 @@ def host_health(host_id: str, query: str = "Check this host's health and give me
     host parameter and can therefore only ever inspect the machine running the API, however
     many servers the customer has enrolled."""
     # Lazy import to avoid a circular import with api.py.
+    # Imported here (not at the top) to avoid a circular import with api.py.
     from health_agent import run_health_check
 
     # Load the host (org scoped).
@@ -367,6 +387,8 @@ def host_health(host_id: str, query: str = "Check this host's health and give me
     run_id = record_run(
         org_id=principal.org_id, host_id=host_id, user_id=principal.user_id,
         agent_key="health", request_text=query, report=result["report"],
+        # Save the run: the tool trace, and the severity computed in Python (not parsed from the
+        # model's prose).
         trace=result["trace"], severity=severity,
     )
     # Return the result plus the run id, the host, and the severity.
@@ -384,6 +406,7 @@ def host_snapshot(host_id: str, principal: Principal = Depends(current_user)):
     Also records the reading, so polling this endpoint *is* the monitoring: history
     accumulates from ordinary dashboard use rather than needing a separate collector."""
     # Lazy imports of the metrics and probes modules.
+    # Lazy import of the metrics repository.
     import metrics as metrics_repo
     import probes as probes_mod
 
@@ -437,13 +460,17 @@ def host_trends(host_id: str, hours: int = 24, principal: Principal = Depends(cu
 def host_series(host_id: str, metric: str, hours: int = 24,
                 principal: Principal = Depends(current_user)):
     """Raw time series for charting."""
+    # Raw time series for charting (e.g. memory over the last N hours).
     import metrics as metrics_repo
 
+    # Tenant check: a host that doesn't belong to the caller's org looks like 404.
     if hosts_repo.get_host(principal.org_id, host_id) is None:
         raise HTTPException(status_code=404, detail="Host not found.")
     try:
+        # hours is clamped to 1..2160 (90 days) so a request can't ask for an unbounded range.
         return {"metric": metric, "hours": hours,
                 "points": metrics_repo.series(host_id, metric, hours=max(1, min(hours, 2160)))}
+    # Unknown metric name -> 400.
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -460,6 +487,7 @@ class ThresholdBody(BaseModel):
 def get_host_thresholds(host_id: str, principal: Principal = Depends(current_user)):
     import metrics as metrics_repo
 
+    # Read the thresholds for this host (404 if not the caller's host).
     if hosts_repo.get_host(principal.org_id, host_id) is None:
         raise HTTPException(status_code=404, detail="Host not found.")
     return metrics_repo.get_thresholds(host_id)
@@ -474,6 +502,7 @@ def put_host_thresholds(host_id: str, body: ThresholdBody,
     correct for both."""
     import metrics as metrics_repo
 
+    # Same tenant check before changing anything.
     if hosts_repo.get_host(principal.org_id, host_id) is None:
         raise HTTPException(status_code=404, detail="Host not found.")
     try:
@@ -488,10 +517,14 @@ def put_host_thresholds(host_id: str, body: ThresholdBody,
 @router.get("/hosts/{host_id}/probe/{probe_name}")
 def host_probe(host_id: str, probe_name: str, principal: Principal = Depends(current_user)):
     host = hosts_repo.get_host(principal.org_id, host_id)
+    # Look the host up (org-scoped); None -> 404.
     if host is None:
         raise HTTPException(status_code=404, detail="Host not found.")
     try:
+        # transport_for(host) picks local / SSH / agent-polling transport; .probe(name) runs one
+        # read-only probe.
         return transport_for(host).probe(probe_name)
+    # TransportError (unreachable, auth failed, timeout) -> 502 with the message.
     except TransportError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
 
@@ -503,6 +536,7 @@ def host_vitals(host_id: str, principal: Principal = Depends(current_user)):
     if host is None:
         raise HTTPException(status_code=404, detail="Host not found.")
     try:
+        # Same pattern for the quick vitals bundle.
         return transport_for(host).vitals()
     except TransportError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
@@ -545,6 +579,7 @@ def agent_poll(principal: Principal = Depends(current_agent)):
     The claim is a conditional UPDATE rather than a SELECT followed by an UPDATE, so two
     agents racing on the same host cannot both win the same job."""
     # Heartbeat: touch last_seen_at (throttled to once per 30 s so polling does not hammer SQLite).
+    # Heartbeat: touch last_seen_at (throttled).
     hosts_repo.touch_host(principal.host_id)
     # This thread's database connection.
     conn = get_conn()
@@ -605,6 +640,8 @@ def record_run(*, org_id, host_id, user_id, agent_key, request_text,
     with tx() as c:
         c.execute(
             "INSERT INTO runs (id, org_id, host_id, user_id, agent_key, request, report, "
+            # Insert the run record: who, which host/agent, request, report, trace JSON, severity
+            # and timestamps.
             "trace_json, severity, started_at, finished_at, error) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (run_id, org_id, host_id, user_id, agent_key, request_text, report,
@@ -619,11 +656,13 @@ def record_run(*, org_id, host_id, user_id, agent_key, request_text,
 def list_runs(limit: int = 50, principal: Principal = Depends(current_user)):
     conn = get_conn()
     rows = conn.execute(
+        # Newest runs first, joined to hosts to show the host name.
         "SELECT r.id, r.host_id, r.agent_key, r.request, r.report, r.severity, "
         "r.started_at, r.error, h.name AS host_name "
         "FROM runs r LEFT JOIN hosts h ON h.id = r.host_id "
         "WHERE r.org_id = ? ORDER BY r.started_at DESC LIMIT ?",
         # Limit clamped to 1-500.
+        # (org, limit) parameters; limit clamped to 1..500.
         (principal.org_id, max(1, min(limit, 500))),
     ).fetchall()
     # Convert database rows to dictionaries.
@@ -639,6 +678,7 @@ def collector_status(principal: Principal = Depends(current_user)):
     Worth an endpoint of its own: a monitoring product whose own collector has quietly stopped
     still renders perfectly, still answers every question, and is silently blind. That failure
     has to be visible from the outside."""
+    # Collector status: is the background sampler alive and when did it last run?
     import collector
 
     return collector.status()
@@ -649,6 +689,7 @@ def collector_status(principal: Principal = Depends(current_user)):
 def collector_run_now(principal: Principal = Depends(current_user)):
     import collector
 
+    # Trigger one sampling pass right now.
     return collector.collect_now()
 
 
@@ -659,6 +700,8 @@ def health():
     """Deployment posture at a glance. Both flags being false is fine locally and is a
     release blocker in production — which is exactly why they are reported rather than
     assumed."""
+    # Health payload: ok flag, whether auth is enforced, whether a real encryption key is
+    # configured.
     return {
         "ok": True,
         "auth_enforced": require_auth_enabled(),

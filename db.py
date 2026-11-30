@@ -8,6 +8,16 @@
 #           ON DELETE CASCADE, indexes, parameterised queries.
 # TABLES (10): orgs, users, sessions, hosts, host_enrolment, host_credentials, runs, jobs, metrics,
 # host_settings.
+# CROSS-Q (brief): WHY raw sqlite3 and SQL, not an ORM?  A: a small, flat schema where it matters
+# which column is indexed and which query the auth check runs on every request - an ORM would hide
+# that and add a mapping layer to save ~40 lines. WHY WAL and foreign keys as per-connection
+# PRAGMAs?  A: WAL lets the API and the collector read/write concurrently; SQLite leaves foreign
+# keys OFF by default, and both settings are per-connection, so they are set in _connect. WHY one
+# connection per thread?  A: sqlite3 connections must not be shared across threads. WHY text ISO
+# timestamps?  A: sortable and readable. WHY ON DELETE CASCADE / SET NULL?  A: deleting an org or
+# host cleans up its children, while runs keep history with a NULL host.
+# HONEST NOTES: SQLite = single-writer; there is no migration framework (the schema is CREATE TABLE
+# IF NOT EXISTS), so changing a column later needs a manual migration.
 """SQLite schema and connection handling for the multi-tenant control plane.
 
 Deliberately raw sqlite3 rather than an ORM. The whole data model is five tables with no
